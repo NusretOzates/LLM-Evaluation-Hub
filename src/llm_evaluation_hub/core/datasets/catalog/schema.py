@@ -5,7 +5,7 @@ from pathlib import Path
 
 from llm_evaluation_hub.core.datasets.catalog.storage import catalog_connection, catalog_lock
 
-CATALOG_SCHEMA_VERSION = 6
+CATALOG_SCHEMA_VERSION = 7
 
 _SCHEMA = """
 CREATE TABLE tags (
@@ -80,7 +80,7 @@ CREATE TABLE dataset_output_formats (
     dataset_id TEXT PRIMARY KEY REFERENCES datasets(id), payload TEXT NOT NULL
 );
 CREATE TABLE inference_runs (
-    id TEXT PRIMARY KEY, state TEXT NOT NULL, created_at TEXT NOT NULL,
+    id TEXT PRIMARY KEY, name TEXT NOT NULL, state TEXT NOT NULL, created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL, spec TEXT NOT NULL, total INTEGER NOT NULL, error TEXT
 );
 CREATE TABLE inference_run_datasets (
@@ -104,6 +104,7 @@ CREATE TABLE evaluation_definitions (
 );
 CREATE TABLE evaluation_runs (
     id TEXT PRIMARY KEY, source_inference_run_id TEXT NOT NULL,
+    source_run_name TEXT NOT NULL, source_model TEXT NOT NULL,
     state TEXT NOT NULL, settings TEXT NOT NULL, total INTEGER NOT NULL,
     created_at TEXT NOT NULL, updated_at TEXT NOT NULL, error TEXT
 );

@@ -11,6 +11,7 @@ from llm_evaluation_hub.inference.compiler import compile_request, validate_form
 from llm_evaluation_hub.inference.contracts import (
     ConnectionProfile,
     FrozenDataset,
+    LinkedEvaluationSummary,
     OutputFormat,
     ResultPage,
     RowResult,
@@ -132,11 +133,17 @@ class InferenceStore:
                 datasets.append((row, output, count))
             frozen = spec.model_dump(mode="json", by_alias=True)
             frozen["profile"] = profile.model_dump(mode="json")
+            dataset_names = [row["name"] for row, _, _ in datasets]
+            default_name = f"{profile.name} · {', '.join(dataset_names[:2])}"
+            if len(dataset_names) > 2:
+                default_name += f" +{len(dataset_names) - 2}"
+            run_name = spec.name.strip() or default_name
+            frozen["name"] = run_name
             total = sum(count for _, _, count in datasets)
             db.execute(
-                "INSERT INTO inference_runs (id, state, created_at, "
-                "updated_at, spec, total) VALUES (?, 'queued', ?, ?, ?, ?)",
-                (run_id, timestamp, timestamp, encode(frozen), total),
+                "INSERT INTO inference_runs (id, name, state, created_at, "
+                "updated_at, spec, total) VALUES (?, ?, 'queued', ?, ?, ?, ?)",
+                (run_id, run_name, timestamp, timestamp, encode(frozen), total),
             )
             for row, output, count in datasets:
                 db.execute(
@@ -155,14 +162,34 @@ class InferenceStore:
                 )
         return self.run(run_id)
 
-    def run(self, run_id: str) -> RunView:
-        """Return a run and committed result count."""
+    def run(self, run_id: str, *, include_evaluations: bool = True) -> RunView:
+        """Return a run, aggregate metrics, and optional linked evaluations."""
+        from llm_evaluation_hub.evaluation.registry import METHODS
+
         with catalog_connection(self.root) as db:
             row = db.execute(
-                "SELECT *, (SELECT count(*) FROM inference_results WHERE "
-                "run_id = inference_runs.id) AS completed FROM inference_runs WHERE id = ?",
+                "SELECT *, "
+                "(SELECT count(*) FROM inference_results "
+                "WHERE run_id = inference_runs.id) AS completed, "
+                "(SELECT count(*) FROM inference_results "
+                "WHERE run_id = inference_runs.id "
+                "AND json_extract(payload, '$.status') != 'ok') AS error_count, "
+                "(SELECT avg(CAST(json_extract(payload, '$.latency_ms') AS REAL)) "
+                "FROM inference_results WHERE run_id = inference_runs.id "
+                "AND json_extract(payload, '$.latency_ms') IS NOT NULL) AS avg_latency_ms, "
+                "(SELECT COALESCE(sum(CAST(json_extract(payload, '$.usage.prompt_tokens') "
+                "AS INTEGER)), 0) FROM inference_results "
+                "WHERE run_id = inference_runs.id) AS total_prompt_tokens, "
+                "(SELECT COALESCE(sum(CAST(json_extract(payload, '$.usage.completion_tokens') "
+                "AS INTEGER)), 0) FROM inference_results "
+                "WHERE run_id = inference_runs.id) AS total_completion_tokens, "
+                "(SELECT count(*) FROM evaluation_runs "
+                "WHERE source_inference_run_id = inference_runs.id) AS evaluation_count "
+                "FROM inference_runs WHERE id = ?",
                 (run_id,),
             ).fetchone()
+            if row is None:
+                raise KeyError("run not found")
             datasets = db.execute(
                 "SELECT d.*, EXISTS(SELECT 1 FROM datasets WHERE id = "
                 "d.dataset_id AND purge_pending = 0) AS input_available, "
@@ -174,17 +201,72 @@ class InferenceStore:
                 "FROM inference_run_datasets d WHERE d.run_id = ? ORDER BY d.name",
                 (run_id,),
             ).fetchall()
-        if row is None:
-            raise KeyError("run not found")
+            linked: list[LinkedEvaluationSummary] = []
+            if include_evaluations:
+                eval_rows = db.execute(
+                    "SELECT id, state, settings, total, created_at, "
+                    "(SELECT count(*) FROM evaluation_results "
+                    "WHERE run_id = evaluation_runs.id) AS completed "
+                    "FROM evaluation_runs WHERE source_inference_run_id = ? "
+                    "ORDER BY created_at DESC",
+                    (run_id,),
+                ).fetchall()
+                for er in eval_rows:
+                    settings = json.loads(er["settings"])
+                    method_id = settings.get("method_id", "")
+                    method = METHODS.get(method_id)
+                    scored = 0
+                    sums: dict[str, float] = {}
+                    for res in db.execute(
+                        "SELECT status, scores FROM evaluation_results WHERE run_id = ?",
+                        (er["id"],),
+                    ):
+                        if res["status"] == "scored" and res["scores"]:
+                            scored += 1
+                            for k, v in json.loads(res["scores"]).items():
+                                sums[k] = sums.get(k, 0.0) + float(v)
+                    selected_total = er["total"] or 0
+                    coverage = (scored / selected_total) if selected_total else 0.0
+                    means = {
+                        m["name"]: (sums.get(m["name"], 0.0) / scored if scored else None)
+                        for m in settings.get("metrics", [])
+                    }
+                    linked.append(
+                        LinkedEvaluationSummary(
+                            id=er["id"],
+                            name=settings.get("name", "Evaluation"),
+                            state=er["state"],
+                            method_id=method_id,
+                            method_label=method.label if method else method_id,
+                            created_at=er["created_at"],
+                            completed=er["completed"],
+                            total=selected_total,
+                            coverage=coverage,
+                            means=means,
+                        )
+                    )
+        spec_data = json.loads(row["spec"])
+        profile_data = spec_data.get("profile") if isinstance(spec_data, dict) else None
+        profile_name = profile_data.get("name", "") if isinstance(profile_data, dict) else ""
+        model_name = profile_data.get("model", "") if isinstance(profile_data, dict) else ""
         return RunView(
             id=row["id"],
+            name=row["name"],
             state=row["state"],
             error=row["error"],
             created_at=row["created_at"],
             updated_at=row["updated_at"],
-            spec=json.loads(row["spec"]),
+            profile_name=profile_name,
+            model=model_name,
+            spec=spec_data,
             completed=row["completed"],
             total=row["total"],
+            error_count=row["error_count"],
+            avg_latency_ms=row["avg_latency_ms"],
+            total_prompt_tokens=row["total_prompt_tokens"],
+            total_completion_tokens=row["total_completion_tokens"],
+            evaluation_count=row["evaluation_count"],
+            linked_evaluations=linked,
             datasets=[
                 FrozenDataset(
                     id=d["dataset_id"],
@@ -227,7 +309,7 @@ class InferenceStore:
                 row[0]
                 for row in db.execute("SELECT id FROM inference_runs ORDER BY created_at DESC")
             ]
-        return [self.run(run_id) for run_id in ids]
+        return [self.run(run_id, include_evaluations=False) for run_id in ids]
 
     def results(
         self,

@@ -1,10 +1,13 @@
-import { ChevronLeft, ChevronRight } from "lucide-react";
-import { useEffect, useId, useRef, useState, type ReactNode } from "react";
+import { ChevronLeft, ChevronRight, Search } from "lucide-react";
+import { useEffect, useId, useRef, useState } from "react";
 import { Link } from "react-router";
+import { Button } from "~/components/ui/button";
+import { Input } from "~/components/ui/input";
+import { cn } from "~/lib/utils";
 import type { ExamplePage } from "../../catalog-types";
 import { useShortcut } from "../../shared/browser";
 import { formatCount } from "../../shared/format";
-import { PAGE_SIZE, matches, facetValues, preview } from "./model";
+import { facetValues, matches, PAGE_SIZE, preview } from "./model";
 
 export function RowIndex({
   go,
@@ -21,6 +24,7 @@ export function RowIndex({
   const filterRef = useRef<HTMLInputElement>(null);
   const [query, setQuery] = useState("");
   const [facet, setFacet] = useState<string | null>(null);
+
   const start = page.examples.length === 0 ? 0 : page.offset + 1;
   const end = page.offset + page.examples.length;
   const hasPrevious = page.offset > 0;
@@ -40,16 +44,18 @@ export function RowIndex({
   }, [selected, query, facet]);
 
   return (
-    <section aria-labelledby="rows-heading" className="row-index">
-      <p className="page-range">
-        {formatCount(start)}–{formatCount(end)} of {formatCount(page.total)}
-      </p>
-      <div className="index-bar">
-        <h2 className="sr-only" id="rows-heading">
-          Rows
-        </h2>
+    <section aria-labelledby="rows-heading" className="flex flex-col h-full min-h-0 border-r border-border bg-card/50">
+      <div className="p-3 space-y-2.5 border-b border-border shrink-0">
+        <div className="flex items-center justify-between text-[11px] font-mono text-muted-foreground">
+          <h2 id="rows-heading" className="font-semibold uppercase tracking-wider">
+            Rows
+          </h2>
+          <span>
+            {formatCount(start)}–{formatCount(end)} / {formatCount(page.total)}
+          </span>
+        </div>
+
         <form
-          className="jump"
           onSubmit={(event) => {
             event.preventDefault();
             const trimmed = query.trim();
@@ -58,30 +64,32 @@ export function RowIndex({
               setQuery("");
             }
           }}
+          className="relative"
         >
-          <label htmlFor="row-search">Search this page</label>
-          <input
+          <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 size-3.5 text-muted-foreground" />
+          <Input
             id="row-search"
             aria-label="Filter rows or go to a row number"
             autoComplete="off"
             onChange={(event) => setQuery(event.target.value)}
-            placeholder="Filter or row #"
+            placeholder="Filter or row # (/)"
             ref={filterRef}
             value={query}
+            className="pl-8 h-8 text-xs"
           />
         </form>
-      </div>
-      {facetKeys.length > 0 ? (
-        <div className="segment-filters">
-          <div className="segment-field">
-            <label htmlFor={segmentId}>Segment</label>
+
+        {facetKeys.length > 0 && (
+          <div className="grid grid-cols-2 gap-1.5">
             <select
               id={segmentId}
+              aria-label="Segment key"
               value={facetKey ?? ""}
               onChange={(event) => {
                 setFacetKey(event.target.value || null);
                 setFacet(null);
               }}
+              className="h-7 rounded-md border border-input bg-background px-2 text-[11px] font-mono"
             >
               {facetKeys.map((key) => (
                 <option key={key} value={key}>
@@ -89,86 +97,93 @@ export function RowIndex({
                 </option>
               ))}
             </select>
-          </div>
-          <div className="segment-field">
-            <label htmlFor={valueId}>Value</label>
             <select
               id={valueId}
               aria-label="Segment value"
               value={facet === null ? "all" : `value:${facet}`}
               onChange={(event) => setFacet(event.target.value === "all" ? null : event.target.value.slice(6))}
+              className="h-7 rounded-md border border-input bg-background px-2 text-[11px] font-mono"
             >
               <option value="all">All values</option>
               {facets.map((value) => (
                 <option key={value} value={`value:${value}`}>
-                  {value === "" ? "(Empty value)" : value}
+                  {value === "" ? "(empty)" : value}
                 </option>
               ))}
             </select>
           </div>
-          <p className="hint">Values and filters apply to this page only.</p>
-          <p className="hint" role="status">
-            {formatCount(items.length)} of {formatCount(page.examples.length)} examples match
-          </p>
-        </div>
-      ) : null}
-      <ol className="row-items" ref={listRef}>
-        {items.length === 0 ? <li className="hint row-empty">No rows on this page match.</li> : null}
-        {items.map(({ example, row }) => (
-          <li key={row}>
-            <Link
-              aria-current={row === selected ? "true" : undefined}
-              onClick={(event) => {
-                event.preventDefault();
-                go(row);
-              }}
-              className="row-item"
-              preventScrollReset
-              replace
-              to={`?offset=${page.offset}&row=${row}`}
-            >
-              <span className="row-item-head">
-                <span className="mono">#{row}</span>
-                <span className="row-item-meta mono">{Object.values(example.segments).join(" · ")}</span>
-              </span>
-              <span className="row-item-preview">{preview(example)}</span>
-            </Link>
-          </li>
-        ))}
+        )}
+      </div>
+
+      <ol className="flex-1 overflow-y-auto divide-y divide-border/50" ref={listRef}>
+        {items.length === 0 ? (
+          <li className="px-3 py-6 text-center text-xs text-muted-foreground">No rows on this page match.</li>
+        ) : (
+          items.map(({ example, row }) => {
+            const active = row === selected;
+            return (
+              <li key={row}>
+                <Link
+                  aria-current={active ? "true" : undefined}
+                  onClick={(event) => {
+                    event.preventDefault();
+                    go(row);
+                  }}
+                  preventScrollReset
+                  replace
+                  to={`?offset=${page.offset}&row=${row}`}
+                  className={cn(
+                    "block px-3 py-2.5 transition-colors",
+                    active
+                      ? "bg-primary/10 border-l-2 border-l-primary"
+                      : "hover:bg-muted/50 border-l-2 border-l-transparent",
+                  )}
+                >
+                  <div className="flex items-center justify-between gap-2 text-[11px] font-mono">
+                    <span className={cn("font-semibold", active ? "text-primary" : "text-foreground")}>#{row}</span>
+                    <span className="truncate text-muted-foreground">
+                      {Object.values(example.segments).join(" · ")}
+                    </span>
+                  </div>
+                  <p className="mt-0.5 text-xs text-muted-foreground line-clamp-2 leading-snug">{preview(example)}</p>
+                </Link>
+              </li>
+            );
+          })
+        )}
       </ol>
-      <nav aria-label="Row pages" className="pager">
-        <PageLink disabled={!hasPrevious} label="Previous page" to={`?offset=${Math.max(0, page.offset - PAGE_SIZE)}`}>
-          <ChevronLeft aria-hidden="true" size={15} strokeWidth={1.75} />
-        </PageLink>
-        <PageLink disabled={!hasNext} label="Next page" to={`?offset=${page.offset + PAGE_SIZE}`}>
-          <ChevronRight aria-hidden="true" size={15} strokeWidth={1.75} />
-        </PageLink>
+
+      <nav
+        aria-label="Row pages"
+        className="flex items-center justify-between border-t border-border px-2.5 py-2 shrink-0 bg-card"
+      >
+        <Button variant="outline" size="sm" className="h-7 px-2 text-xs" disabled={!hasPrevious} asChild={hasPrevious}>
+          {hasPrevious ? (
+            <Link to={`?offset=${Math.max(0, page.offset - PAGE_SIZE)}`}>
+              <ChevronLeft className="size-3.5" />
+              Prev
+            </Link>
+          ) : (
+            <span>
+              <ChevronLeft className="size-3.5" />
+              Prev
+            </span>
+          )}
+        </Button>
+        <Button variant="outline" size="sm" className="h-7 px-2 text-xs" disabled={!hasNext} asChild={hasNext}>
+          {hasNext ? (
+            <Link to={`?offset=${page.offset + PAGE_SIZE}`}>
+              Next
+              <ChevronRight className="size-3.5" />
+            </Link>
+          ) : (
+            <span>
+              Next
+              <ChevronRight className="size-3.5" />
+            </span>
+          )}
+        </Button>
       </nav>
     </section>
-  );
-}
-
-function PageLink({
-  children,
-  disabled,
-  label,
-  to,
-}: {
-  children: ReactNode;
-  disabled: boolean;
-  label: string;
-  to: string;
-}) {
-  if (disabled) {
-    return (
-      <button disabled aria-label={label} className="icon-button is-disabled" type="button">
-        {children}
-      </button>
-    );
-  }
-  return (
-    <Link aria-label={label} className="icon-button" to={to}>
-      {children}
-    </Link>
   );
 }

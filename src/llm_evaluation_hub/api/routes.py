@@ -142,3 +142,26 @@ def examples_by_id(
         limit=limit,
         examples=catalog.examples(record.name, offset=offset, limit=limit),
     )
+
+
+@router.get("/dataset-ids/{dataset_id}/activity")
+def dataset_activity(dataset_id: str, catalog: Catalog, request: Request) -> dict[str, object]:
+    """Return recent inference runs and evaluations referencing this dataset."""
+    catalog.get_by_id(dataset_id)
+    inf_store = request.app.state.inference_store
+    eval_store = request.app.state.evaluation_store
+    inference_runs = [
+        r.model_dump(mode="json")
+        for r in inf_store.runs()
+        if any(d.id == dataset_id for d in r.datasets)
+    ][:10]
+    evaluations = [
+        e
+        for e in eval_store.runs()
+        if any(d["dataset_id"] == dataset_id for d in e["datasets"])
+    ][:10]
+    return {
+        "dataset_id": dataset_id,
+        "inference_runs": inference_runs,
+        "evaluations": evaluations,
+    }

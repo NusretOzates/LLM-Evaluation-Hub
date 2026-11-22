@@ -2,6 +2,11 @@
   "files": {
     "includes": ["**", "!app/api-schema.ts", "!build/**", "!.react-router/**"]
   },
+  "css": {
+    "parser": {
+      "tailwindDirectives": true
+    }
+  },
   "formatter": {
     "indentStyle": "space",
     "indentWidth": 2,
@@ -17,7 +22,13 @@
     "rules": {
       "preset": "recommended",
       "a11y": {
-        "noAutofocus": "off"
+        "noAutofocus": "off",
+        "noLabelWithoutControl": {
+          "level": "error",
+          "options": {
+            "inputComponents": ["Checkbox", "Switch"]
+          }
+        }
       },
       "suspicious": {
         "noArrayIndexKey": "off"

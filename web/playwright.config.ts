@@ -4,12 +4,25 @@ const apiPort = process.env.WORKBENCH_TEST_API_PORT ?? "8000";
 const webPort = process.env.WORKBENCH_TEST_WEB_PORT ?? "5173";
 const apiUrl = `http://127.0.0.1:${apiPort}`;
 const webUrl = `http://127.0.0.1:${webPort}`;
+
 export default defineConfig({
   testDir: "./e2e",
+  snapshotPathTemplate: "{testDir}/__snapshots__/{arg}{ext}",
   fullyParallel: false,
   workers: 1,
   retries: 0,
-  use: { baseURL: webUrl, trace: "retain-on-failure" },
+  expect: {
+    toHaveScreenshot: {
+      animations: "disabled",
+      maxDiffPixelRatio: 0.02,
+      threshold: 0.2,
+    },
+  },
+  use: {
+    baseURL: webUrl,
+    viewport: { width: 1440, height: 900 },
+    trace: "retain-on-failure",
+  },
   webServer: [
     {
       command: "cd .. && uv run python scripts/serve_test_catalog.py",

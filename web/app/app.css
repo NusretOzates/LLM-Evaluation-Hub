@@ -1,21 +1,222 @@
-@import "./styles/base.css";
-@import "./styles/shell.css";
-@import "./styles/workspace.css";
-@import "./styles/catalog.css";
-@import "./styles/empty.css";
-@import "./styles/inspector.css";
-@import "./styles/overrides.css";
+@import "tailwindcss";
+@import "tw-animate-css";
 
-@import "./styles/imports.css";
+@custom-variant dark (&:is(.dark *, [data-theme="dark"] *));
 
-@import "./styles/tag-picker.css";
+@theme inline {
+  --font-sans: "Inter Variable", "Inter", system-ui, -apple-system, "Segoe UI", sans-serif;
+  --font-mono: "JetBrains Mono Variable", "JetBrains Mono", ui-monospace, "Cascadia Code", "SF Mono", monospace;
 
-@import "./styles/action-menu.css";
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-destructive-foreground: var(--destructive-foreground);
+  --color-border: var(--border);
+  --color-input: var(--input);
+  --color-ring: var(--ring);
 
-@import "./styles/tags.css";
+  --color-sidebar: var(--sidebar);
+  --color-sidebar-foreground: var(--sidebar-foreground);
+  --color-sidebar-primary: var(--sidebar-primary);
+  --color-sidebar-primary-foreground: var(--sidebar-primary-foreground);
+  --color-sidebar-accent: var(--sidebar-accent);
+  --color-sidebar-accent-foreground: var(--sidebar-accent-foreground);
+  --color-sidebar-border: var(--sidebar-border);
+  --color-sidebar-ring: var(--sidebar-ring);
 
-@import "./styles/inference.css";
+  --color-chart-1: var(--chart-1);
+  --color-chart-2: var(--chart-2);
+  --color-chart-3: var(--chart-3);
+  --color-chart-4: var(--chart-4);
+  --color-chart-5: var(--chart-5);
 
-@import "./styles/select.css";
+  --radius-sm: calc(var(--radius) - 3px);
+  --radius-md: calc(var(--radius) - 1px);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) + 4px);
+}
 
-@import "./styles/evaluation.css";
+:root {
+  --radius: 0.625rem;
+
+  /* Analytics Studio Light Mode: crisp cool slate canvas + elevated white surfaces */
+  --background: oklch(0.958 0.008 258);
+  --foreground: oklch(0.165 0.022 260);
+  --card: oklch(1 0 0);
+  --card-foreground: oklch(0.165 0.022 260);
+  --popover: oklch(1 0 0);
+  --popover-foreground: oklch(0.165 0.022 260);
+
+  /* Electric Indigo Primary */
+  --primary: oklch(0.51 0.215 264);
+  --primary-foreground: oklch(0.99 0.005 264);
+
+  --secondary: oklch(0.935 0.012 258);
+  --secondary-foreground: oklch(0.22 0.024 260);
+  --muted: oklch(0.942 0.009 258);
+  --muted-foreground: oklch(0.42 0.022 258);
+  --accent: oklch(0.935 0.032 264);
+  --accent-foreground: oklch(0.35 0.14 264);
+
+  --destructive: oklch(0.56 0.215 22);
+  --destructive-foreground: oklch(0.99 0.005 22);
+
+  --border: oklch(0.885 0.012 258);
+  --input: oklch(0.845 0.014 258);
+  --ring: oklch(0.51 0.215 264);
+
+  /* Contrasted Studio Sidebar */
+  --sidebar: oklch(0.985 0.005 258);
+  --sidebar-foreground: oklch(0.24 0.022 260);
+  --sidebar-primary: oklch(0.51 0.215 264);
+  --sidebar-primary-foreground: oklch(0.99 0.005 264);
+  --sidebar-accent: oklch(0.935 0.032 264);
+  --sidebar-accent-foreground: oklch(0.32 0.14 264);
+  --sidebar-border: oklch(0.89 0.012 258);
+  --sidebar-ring: oklch(0.51 0.215 264);
+
+  /* Vibrant multi-series analytics palette */
+  --chart-1: #4f46e5;
+  --chart-2: #0ea5e9;
+  --chart-3: #10b981;
+  --chart-4: #f59e0b;
+  --chart-5: #ec4899;
+
+  color-scheme: light;
+}
+
+:root.dark,
+:root[data-theme="dark"] {
+  /* Deep obsidian-navy canvas + clearly elevated slate-navy cards */
+  --background: oklch(0.125 0.02 262);
+  --foreground: oklch(0.955 0.008 252);
+  --card: oklch(0.172 0.022 260);
+  --card-foreground: oklch(0.955 0.008 252);
+  --popover: oklch(0.19 0.024 260);
+  --popover-foreground: oklch(0.955 0.008 252);
+
+  /* Luminous Indigo Primary (WCAG AA compliant with white text) */
+  --primary: oklch(0.55 0.215 264);
+  --primary-foreground: oklch(0.99 0.004 264);
+
+  --secondary: oklch(0.23 0.024 260);
+  --secondary-foreground: oklch(0.93 0.008 252);
+  --muted: oklch(0.21 0.022 260);
+  --muted-foreground: oklch(0.68 0.018 255);
+  --accent: oklch(0.26 0.06 264);
+  --accent-foreground: oklch(0.84 0.11 264);
+
+  --destructive: oklch(0.64 0.21 22);
+  --destructive-foreground: oklch(0.99 0.005 22);
+
+  --border: oklch(0.27 0.024 260);
+  --input: oklch(0.3 0.026 260);
+  --ring: oklch(0.675 0.195 264);
+
+  --sidebar: oklch(0.105 0.018 264);
+  --sidebar-foreground: oklch(0.86 0.012 252);
+  --sidebar-primary: oklch(0.675 0.195 264);
+  --sidebar-primary-foreground: oklch(0.99 0.004 264);
+  --sidebar-accent: oklch(0.215 0.045 264);
+  --sidebar-accent-foreground: oklch(0.94 0.05 264);
+  --sidebar-border: oklch(0.215 0.022 262);
+  --sidebar-ring: oklch(0.675 0.195 264);
+
+  /* Luminous dark-mode analytics palette */
+  --chart-1: #818cf8;
+  --chart-2: #38bdf8;
+  --chart-3: #34d399;
+  --chart-4: #fbbf24;
+  --chart-5: #f472b6;
+
+  color-scheme: dark;
+}
+
+@layer base {
+  * {
+    @apply border-border outline-ring/50;
+  }
+
+  html,
+  body {
+    @apply h-full bg-background text-foreground font-sans;
+    font-optical-sizing: auto;
+    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
+    text-rendering: optimizeLegibility;
+  }
+
+  .dark body,
+  [data-theme="dark"] body {
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  body {
+    @apply overflow-hidden text-sm;
+  }
+
+  .tabular-nums,
+  code,
+  pre,
+  kbd {
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Subtle dot-grid studio backdrop for analytical pages */
+.studio-canvas {
+  background-image: radial-gradient(color-mix(in oklch, var(--foreground) 6%, transparent) 1px, transparent 1px);
+  background-size: 24px 24px;
+}
+
+/* CodeMirror polish inside Tailwind surfaces */
+.cm-editor {
+  @apply text-[13px] font-mono bg-transparent;
+}
+
+.cm-editor.cm-focused {
+  @apply outline-none;
+}
+
+.cm-editor .cm-gutters {
+  @apply bg-muted/40 border-r border-border text-muted-foreground;
+}
+
+.cm-editor .cm-content {
+  @apply py-2;
+}
+
+.cm-diagnostic-line {
+  background-color: color-mix(in oklch, var(--destructive) 16%, transparent);
+}
+
+/* Custom scrollbars for dense data workspaces */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: color-mix(in oklch, var(--muted-foreground) 26%, transparent);
+  border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: color-mix(in oklch, var(--muted-foreground) 44%, transparent);
+}

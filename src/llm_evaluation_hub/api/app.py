@@ -16,6 +16,7 @@ from llm_evaluation_hub.api.evaluation_routes import router as evaluation_router
 from llm_evaluation_hub.api.import_routes import import_validation_error
 from llm_evaluation_hub.api.import_routes import router as import_router
 from llm_evaluation_hub.api.inference_routes import router as inference_router
+from llm_evaluation_hub.api.overview_routes import router as overview_router
 from llm_evaluation_hub.api.routes import router
 from llm_evaluation_hub.api.schemas import InvalidRequestError
 from llm_evaluation_hub.core.datasets.catalog import (
@@ -90,6 +91,7 @@ def create_app(
     application.include_router(import_router)
     application.include_router(inference_router)
     application.include_router(evaluation_router)
+    application.include_router(overview_router)
     _register_errors(application)
     logger.info("Serving catalog at %s", catalog_root)
     return application

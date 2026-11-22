@@ -1,22 +1,24 @@
 import { defaultKeymap, history, historyKeymap } from "@codemirror/commands";
 import { markdown } from "@codemirror/lang-markdown";
 import { Compartment } from "@codemirror/state";
-import { useTheme } from "../../shared/theme";
 import { EditorView, keymap, lineNumbers } from "@codemirror/view";
+import { Plus } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
+import { Button } from "~/components/ui/button";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "~/components/ui/select";
+import { useTheme } from "../../shared/theme";
 
 const editorTheme = (dark: boolean) =>
   EditorView.theme(
     {
-      "&": { color: dark ? "#e8eef3" : "#18232d", backgroundColor: dark ? "#1b242d" : "#fff" },
-      ".cm-gutters": {
-        backgroundColor: dark ? "#1b242d" : "#fff",
-        color: dark ? "#a9b7c4" : "#52616e",
-        border: "none",
+      "&": {
+        color: dark ? "#e5edf5" : "#18232d",
+        backgroundColor: "transparent",
+        minHeight: "170px",
       },
-      ".cm-cursor": { borderLeftColor: dark ? "#e8eef3" : "#18232d" },
+      ".cm-cursor": { borderLeftColor: dark ? "#e5edf5" : "#18232d" },
       ".cm-selectionBackground, &.cm-focused .cm-selectionBackground": {
-        backgroundColor: dark ? "#345f60" : "#cce8e5",
+        backgroundColor: dark ? "rgba(96, 213, 205, 0.25)" : "rgba(8, 126, 130, 0.16)",
       },
     },
     { dark },
@@ -40,6 +42,13 @@ export function PromptEditor({
   const change = useRef(onChange);
   const [field, setField] = useState(fields[0] ?? "conversation");
   change.current = onChange;
+
+  useEffect(() => {
+    if (fields.length > 0 && !fields.includes(field)) {
+      setField(fields[0] ?? "conversation");
+    }
+  }, [fields, field]);
+
   useEffect(() => {
     if (!host.current) return;
     const editor = new EditorView({
@@ -64,17 +73,20 @@ export function PromptEditor({
       view.current = null;
     };
   }, []);
+
   useEffect(() => {
     view.current?.dispatch({ effects: theme.current.reconfigure(editorTheme(resolvedTheme === "dark")) });
   }, [resolvedTheme]);
+
   useEffect(() => {
     const editor = view.current;
     if (editor && editor.state.doc.toString() !== value)
       editor.dispatch({ changes: { from: 0, to: editor.state.doc.length, insert: value } });
   }, [value]);
+
   const insert = () => {
     const editor = view.current;
-    if (!editor) return;
+    if (!editor || !field) return;
     const selection = editor.state.selection.main;
     const token = `{{${field}}}`;
     editor.dispatch({
@@ -83,21 +95,28 @@ export function PromptEditor({
     });
     editor.focus();
   };
+
   return (
-    <div>
-      <div className="processor-editor" ref={host} />
-      <div className="prompt-toolbar">
-        <label>
-          Insert field{" "}
-          <select value={field} onChange={(e) => setField(e.target.value)}>
+    <div className="space-y-2.5">
+      <div className="rounded-lg border border-border bg-background overflow-hidden" ref={host} />
+      <div className="flex flex-wrap items-center gap-2">
+        <span className="text-xs text-muted-foreground">Insert placeholder:</span>
+        <Select value={field} onValueChange={setField}>
+          <SelectTrigger className="w-60 h-8 text-xs font-mono">
+            <SelectValue placeholder="Choose field" />
+          </SelectTrigger>
+          <SelectContent>
             {fields.map((name) => (
-              <option key={name}>{name}</option>
+              <SelectItem key={name} value={name} className="font-mono text-xs">
+                {`{{${name}}}`}
+              </SelectItem>
             ))}
-          </select>
-        </label>{" "}
-        <button className="control-button" type="button" onClick={insert}>
+          </SelectContent>
+        </Select>
+        <Button type="button" variant="outline" size="sm" onClick={insert}>
+          <Plus className="size-3.5" />
           Insert at cursor
-        </button>
+        </Button>
       </div>
     </div>
   );

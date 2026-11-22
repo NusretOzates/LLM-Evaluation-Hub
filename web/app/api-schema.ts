@@ -7,6 +7,14 @@ export type AssistantMessage = {
   "thinking"?: string | null;
 };
 
+export type CompareEvaluationsRequest = {
+  "evaluation_ids": Array<string>;
+  "group_by"?: "overall" | "dataset" | "tag" | "segment";
+  "segment_key"?: string | null;
+  "dataset_ids"?: Array<string>;
+  "tag_paths"?: Array<string>;
+};
+
 export type ConnectionProfile = {
   "id"?: string;
   "name": string;
@@ -176,6 +184,19 @@ export type JsonValue_Input = string | boolean | number | number | Array<JsonVal
 
 export type JsonValue_Output = string | boolean | number | number | Array<JsonValue_Output> | { [key: string]: JsonValue_Output } | null;
 
+export type LinkedEvaluationSummary = {
+  "id": string;
+  "name": string;
+  "state": string;
+  "method_id": string;
+  "method_label": string;
+  "created_at": string;
+  "completed": number;
+  "total": number;
+  "coverage": number;
+  "means"?: { [key: string]: number | null };
+};
+
 export type MediaPart = {
   "type": "image" | "video" | "audio";
   "url"?: string | null;
@@ -271,6 +292,7 @@ export type RowResult = {
 };
 
 export type RunSpec = {
+  "name"?: string;
   "dataset_ids"?: Array<string>;
   "tags"?: Array<string>;
   "profile_id": string;
@@ -284,13 +306,22 @@ export type RunSpec = {
 
 export type RunView = {
   "id": string;
+  "name": string;
   "state": string;
   "error"?: string | null;
   "created_at": string;
   "updated_at": string;
+  "profile_name"?: string;
+  "model"?: string;
   "spec": { [key: string]: JsonValue_Output };
   "completed": number;
   "total": number;
+  "error_count"?: number;
+  "avg_latency_ms"?: number | null;
+  "total_prompt_tokens"?: number;
+  "total_completion_tokens"?: number;
+  "evaluation_count"?: number;
+  "linked_evaluations"?: Array<LinkedEvaluationSummary>;
   "datasets"?: Array<FrozenDataset>;
 };
 

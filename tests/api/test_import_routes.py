@@ -13,10 +13,10 @@ from fastapi.testclient import TestClient
 from llm_evaluation_hub.api import create_app
 from llm_evaluation_hub.core.datasets.processing import process_rows
 from llm_evaluation_hub.core.datasets.records import JsonValue, ProcessedExample
+from llm_evaluation_hub.execution.python import RUNTIME_VERSION, ProcessorError
 from llm_evaluation_hub.imports.contracts import SampleRequest, SourceSpec
 from llm_evaluation_hub.imports.jobs import ImportSupervisor
 from llm_evaluation_hub.imports.previews import PreviewService
-from llm_evaluation_hub.execution.python import RUNTIME_VERSION, ProcessorError
 from llm_evaluation_hub.imports.worker import validated_spec
 
 CODE = """def process(row):
@@ -216,7 +216,7 @@ def test_current_jobs_remain_readable(import_client: TestClient, application: Fa
     assert preview is not None
     spec = preview["spec"]
     assert isinstance(spec, dict)
-    spec = {**spec, "tags": []}
+    spec = {**spec, "tags": [], "output_format": {"kind": "text", "schema": None, "strict": True}}
     current = supervisor.store.create_job("current", spec, "current")
     supervisor.store.update_job(str(current["id"]), state="failed", phase="failed")
 

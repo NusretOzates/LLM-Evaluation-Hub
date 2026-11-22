@@ -27,7 +27,12 @@ class EvaluationStore:
         """Definitions."""
         with catalog_connection(self.root) as db:
             return [
-                {"id": row["id"], **json.loads(row["settings"])}
+                {
+                    "id": row["id"],
+                    "created_at": row["created_at"],
+                    "updated_at": row["updated_at"],
+                    **json.loads(row["settings"]),
+                }
                 for row in db.execute("SELECT * FROM evaluation_definitions ORDER BY name")
             ]
 
@@ -77,17 +82,32 @@ class EvaluationStore:
         with catalog_connection(self.root) as db:
             db.execute("BEGIN IMMEDIATE")
             source = db.execute(
-                "SELECT state FROM inference_runs WHERE id = ?", (source_id,)
+                "SELECT state, name, spec FROM inference_runs WHERE id = ?", (source_id,)
             ).fetchone()
             if source is None:
                 raise KeyError("source run not found")
-            if source[0] not in ("completed", "canceled", "interrupted"):
+            if source["state"] not in ("completed", "canceled", "interrupted"):
                 raise ValueError("source inference run must be terminal")
+            source_spec = json.loads(source["spec"])
+            source_profile = source_spec.get("profile") if isinstance(source_spec, dict) else {}
+            source_model = (
+                source_profile.get("model", "") if isinstance(source_profile, dict) else ""
+            )
+            source_run_name = source["name"]
             selected = self._selected(db, source_id, dataset_ids)
             total = sum(row["rows_kept"] for row, _ in selected)
             db.execute(
-                "INSERT INTO evaluation_runs VALUES (?, ?, 'queued', ?, ?, ?, ?, NULL)",
-                (run_id, source_id, encode(frozen), total, timestamp, timestamp),
+                "INSERT INTO evaluation_runs VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, NULL)",
+                (
+                    run_id,
+                    source_id,
+                    source_run_name,
+                    source_model,
+                    encode(frozen),
+                    total,
+                    timestamp,
+                    timestamp,
+                ),
             )
             for dataset, tags in selected:
                 dataset_id = dataset["dataset_id"]
@@ -227,8 +247,43 @@ class EvaluationStore:
                             except ValueError as exc:
                                 raise ValueError(f"{dataset['name']} row {ordinal}: {exc}") from exc
 
+    def _headline(
+        self, db: sqlite3.Connection, run_id: str, metrics: list[dict[str, Any]], total: int
+    ) -> dict[str, Any]:
+        """Compute overall coverage and metric means for one evaluation run."""
+        counts = {"scored": 0, "failed": 0, "source_ineligible": 0, "pending": 0}
+        sums: dict[str, float] = {}
+        rows = db.execute(
+            "SELECT r.status, r.scores FROM evaluation_inputs i "
+            "LEFT JOIN evaluation_results r USING(run_id, dataset_id, ordinal) "
+            "WHERE i.run_id = ?",
+            (run_id,),
+        )
+        selected = 0
+        for row in rows:
+            selected += 1
+            status = row["status"] or "pending"
+            counts[status] = counts.get(status, 0) + 1
+            if status == "scored" and row["scores"]:
+                for k, v in json.loads(row["scores"]).items():
+                    sums[k] = sums.get(k, 0.0) + float(v)
+        denominator = selected or total
+        scored = counts["scored"]
+        return {
+            "selected": denominator,
+            "scored": scored,
+            "pending": counts["pending"],
+            "failed": counts["failed"],
+            "source_ineligible": counts["source_ineligible"],
+            "coverage": (scored / denominator) if denominator else 0.0,
+            "means": {
+                m["name"]: (sums.get(m["name"], 0.0) / scored if scored else None)
+                for m in metrics
+            },
+        }
+
     def run(self, run_id: str) -> dict[str, Any]:
-        """Run."""
+        """Return an evaluation run with frozen metadata, segment keys, and headline scores."""
         with catalog_connection(self.root) as db:
             row = db.execute(
                 (
@@ -241,13 +296,27 @@ class EvaluationStore:
             if row is None:
                 raise KeyError("evaluation not found")
             result = dict(row)
-            result["settings"] = json.loads(result["settings"])
+            settings = json.loads(result["settings"])
+            result["settings"] = settings
+            method = METHODS.get(settings.get("method_id", ""))
+            result["method_label"] = method.label if method else settings.get("method_id", "")
             result["datasets"] = [
                 {**dict(d), "tags": json.loads(d["tags"])}
                 for d in db.execute(
                     "SELECT * FROM evaluation_run_datasets WHERE run_id=? ORDER BY name", (run_id,)
                 )
             ]
+            result["segment_keys"] = [
+                r[0]
+                for r in db.execute(
+                    "SELECT DISTINCT j.key FROM evaluation_inputs i, json_each(i.segments) j "
+                    "WHERE i.run_id = ? ORDER BY j.key",
+                    (run_id,),
+                )
+            ]
+            result["headline"] = self._headline(
+                db, run_id, settings.get("metrics", []), result["total"]
+            )
             return result
 
     def runs(self) -> list[dict[str, Any]]:

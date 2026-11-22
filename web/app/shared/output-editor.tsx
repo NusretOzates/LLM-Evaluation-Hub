@@ -1,13 +1,20 @@
-import { Trash2 } from "lucide-react";
+import { Plus, Trash2 } from "lucide-react";
 import { useCallback, useEffect, useId, useRef, useState } from "react";
+import { Badge } from "~/components/ui/badge";
+import { Button } from "~/components/ui/button";
+import { Checkbox } from "~/components/ui/checkbox";
+import { Input } from "~/components/ui/input";
+import { Label } from "~/components/ui/label";
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "~/components/ui/select";
+import { Textarea } from "~/components/ui/textarea";
 import type { JsonValue } from "../catalog-types";
-import { Button } from "./controls";
 import type { Output } from "../features/inference/api";
 
 type Schema = Record<string, JsonValue>;
 const isObject = (value: unknown): value is Schema =>
   value !== null && typeof value === "object" && !Array.isArray(value);
 const keys = new Set(["type", "properties", "required", "additionalProperties", "items", "description", "enum"]);
+
 export function visualReason(schema: Schema): string | null {
   for (const key of Object.keys(schema)) if (!keys.has(key)) return `“${key}” is not supported by the visual editor.`;
   const type = schema.type;
@@ -57,7 +64,9 @@ export function visualReason(schema: Schema): string | null {
   }
   return null;
 }
+
 const initialSchema: Schema = { type: "object", properties: {}, required: [], additionalProperties: false };
+
 export function OutputEditor({
   value,
   onChange,
@@ -88,6 +97,7 @@ export function OutputEditor({
       emitted.current = incoming;
     }
   }, [value.schema]);
+
   const schema = value.schema ?? initialSchema;
   const reason = visualReason(schema);
   useEffect(() => {
@@ -96,12 +106,14 @@ export function OutputEditor({
         (!error && invalidDrafts.length === 0 && !!value.schema && (!value.strict || !strictReason(value.schema))),
     );
   }, [value, error, invalidDrafts, onValidityChange]);
+
   function updateSchema(next: Schema) {
     emitted.current = JSON.stringify(next);
     onChange({ ...value, schema: next });
     setText(JSON.stringify(next, null, 2));
     setError("");
   }
+
   function updateText(next: string) {
     setText(next);
     try {
@@ -117,92 +129,118 @@ export function OutputEditor({
       setError(e instanceof Error ? e.message : "Invalid JSON");
     }
   }
+
   return (
-    <div className="output-editor">
+    <div className="space-y-3 min-w-0">
       {!schemaOnly && (
-        <label className="output-kind" htmlFor={`${id}-kind`}>
-          Output format
-          <select
-            id={`${id}-kind`}
+        <div className="space-y-1.5 max-w-xs">
+          <Label htmlFor={`${id}-kind`}>Output format</Label>
+          <Select
             value={value.kind}
-            onChange={(e) =>
+            onValueChange={(next) =>
               onChange({
                 ...value,
-                kind: e.target.value as Output["kind"],
-                schema: e.target.value === "json_schema" ? schema : value.schema,
+                kind: next as Output["kind"],
+                schema: next === "json_schema" ? schema : value.schema,
               })
             }
           >
-            <option value="text">Text</option>
-            <option value="json_object">JSON object</option>
-            <option value="json_schema">JSON Schema</option>
-          </select>
-        </label>
+            <SelectTrigger id={`${id}-kind`}>
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="text">Plain text</SelectItem>
+              <SelectItem value="json_object">JSON object</SelectItem>
+              <SelectItem value="json_schema">JSON Schema (Structured)</SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
       )}
+
       {value.kind === "json_schema" && (
-        <>
-          <label className="check">
-            <input
-              type="checkbox"
-              checked={value.strict}
-              disabled={schemaOnly}
-              onChange={(e) => onChange({ ...value, strict: e.target.checked })}
-            />{" "}
-            Strict mode
-          </label>
-          <p className="hint">
-            Requires all fields and closed objects. Use Allow null for optional values. Endpoint support may vary.
-          </p>
-          <div className="schema-tabs">
-            <Button type="button" aria-pressed={tab === "visual"} onClick={() => setTab("visual")}>
-              Visual
-            </Button>
-            <Button
-              type="button"
-              disabled={invalidDrafts.length > 0}
-              aria-pressed={tab === "json"}
-              onClick={() => setTab("json")}
-            >
-              JSON
-            </Button>
+        <div className="space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <label className="inline-flex items-center gap-2 text-xs font-medium cursor-pointer">
+              <Checkbox
+                checked={value.strict}
+                disabled={schemaOnly}
+                onCheckedChange={(checked) => onChange({ ...value, strict: Boolean(checked) })}
+              />
+              <span>Strict mode</span>
+            </label>
+
+            <div className="inline-flex rounded-lg bg-muted p-0.5">
+              <button
+                type="button"
+                aria-pressed={tab === "visual"}
+                onClick={() => setTab("visual")}
+                className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+                  tab === "visual"
+                    ? "bg-background text-foreground shadow-2xs"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                Visual
+              </button>
+              <button
+                type="button"
+                disabled={invalidDrafts.length > 0}
+                aria-pressed={tab === "json"}
+                onClick={() => setTab("json")}
+                className={`px-2.5 py-1 rounded-md text-xs font-medium transition-colors cursor-pointer disabled:opacity-50 ${
+                  tab === "json"
+                    ? "bg-background text-foreground shadow-2xs"
+                    : "text-muted-foreground hover:text-foreground"
+                }`}
+              >
+                JSON
+              </button>
+            </div>
           </div>
+
+          <p className="text-xs text-muted-foreground">
+            Strict mode requires every property and closed objects. Use Allow null for optional fields.
+          </p>
+
           {value.strict && value.schema && strictReason(value.schema) && (
-            <p role="alert" className="field-error">
+            <p role="alert" className="text-xs text-rose-600 dark:text-rose-400">
               {strictReason(value.schema)}
             </p>
           )}
+
           {tab === "json" ? (
-            <>
-              <label htmlFor={`${id}-json`}>JSON Schema</label>
-              <textarea
+            <div className="space-y-1.5">
+              <Label htmlFor={`${id}-json`}>JSON Schema</Label>
+              <Textarea
                 id={`${id}-json`}
-                className="inference-json"
+                className="font-mono text-xs min-h-48"
                 value={text}
                 onChange={(e) => updateText(e.target.value)}
                 aria-invalid={!!error}
               />
               {error && (
-                <p role="alert" className="field-error">
+                <p role="alert" className="text-xs text-rose-600 dark:text-rose-400">
                   {error}
                 </p>
               )}
-            </>
+            </div>
           ) : error || reason ? (
-            <p role="status">
-              Visual editing is unavailable: {error || reason} The JSON remains intact; use the JSON tab to edit it.
+            <p role="status" className="text-xs text-muted-foreground rounded-md border border-border bg-muted/40 p-3">
+              Visual editing is unavailable: {error || reason} Use the JSON tab to edit it.
             </p>
           ) : (
-            <div className="schema-builder">
-              <details className="schema-root-description">
-                <summary>About this output (optional)</summary>
-                <label>
-                  Output description
-                  <input
+            <div className="space-y-3">
+              <details className="rounded-lg border border-border bg-muted/20 px-3 py-2">
+                <summary className="cursor-pointer text-xs font-medium text-muted-foreground select-none">
+                  Output description (optional)
+                </summary>
+                <div className="pt-2 space-y-1">
+                  <Input
                     value={typeof schema.description === "string" ? schema.description : ""}
                     onChange={(e) => updateSchema({ ...schema, description: e.target.value })}
+                    placeholder="Describe the whole structured response for the model"
                   />
-                </label>
-                <p className="hint">Describe the whole response for the model.</p>
+                </div>
               </details>
               <SchemaFields
                 schema={schema}
@@ -212,17 +250,20 @@ export function OutputEditor({
               />
             </div>
           )}
-        </>
+        </div>
       )}
     </div>
   );
 }
+
 type DraftReporter = (id: string, valid: boolean) => void;
 const schemaTypes = ["string", "number", "integer", "boolean", "object", "array"];
+
 function typeOf(schema: Schema) {
   const types = Array.isArray(schema.type) ? schema.type : [schema.type];
   return String(types.find((item) => item !== "null") ?? "string");
 }
+
 function changeType(schema: Schema, type: string): Schema {
   const nullable = Array.isArray(schema.type) && schema.type.includes("null");
   const result: Schema = { type: nullable ? [type, "null"] : type };
@@ -231,6 +272,7 @@ function changeType(schema: Schema, type: string): Schema {
   if (type === "array") result.items = { type: "string" };
   return result;
 }
+
 function SchemaFields({
   schema,
   onChange,
@@ -245,6 +287,7 @@ function SchemaFields({
   const properties = isObject(schema.properties) ? schema.properties : {};
   const required = Array.isArray(schema.required) ? schema.required : [];
   const entries = Object.entries(properties);
+
   function add() {
     let name = "field";
     let n = 2;
@@ -255,18 +298,26 @@ function SchemaFields({
       required: strict ? [...required, name] : required,
     });
   }
+
   return (
-    <div className="schema-fields">
-      <div className="schema-fields-header">
-        <div>
-          <strong>Fields</strong>
-          <span className="schema-count">{entries.length}</span>
+    <div className="space-y-2.5 min-w-0">
+      <div className="flex items-center justify-between gap-2">
+        <div className="flex items-center gap-2">
+          <span className="text-xs font-semibold">Fields</span>
+          <Badge variant="secondary" className="font-mono text-[10px]">
+            {entries.length}
+          </Badge>
         </div>
-        <Button type="button" onClick={add}>
+        <Button type="button" variant="outline" size="sm" onClick={add}>
+          <Plus className="size-3.5" />
           Add field
         </Button>
       </div>
-      {entries.length === 0 && <p className="schema-empty">No fields yet. Add a field to describe the response.</p>}
+      {entries.length === 0 && (
+        <p className="text-xs text-muted-foreground rounded-lg border border-dashed border-border p-4 text-center">
+          No fields yet. Add a field to define the structured response.
+        </p>
+      )}
       {entries.map(
         ([name, child]) =>
           isObject(child) && (
@@ -305,6 +356,7 @@ function SchemaFields({
     </div>
   );
 }
+
 function FieldCard({
   name,
   schema,
@@ -330,36 +382,36 @@ function FieldCard({
 }) {
   const type = typeOf(schema);
   return (
-    <div className="schema-property">
-      <div className="schema-field-row">
+    <div className="rounded-lg border border-border bg-card p-3 space-y-2.5 min-w-0">
+      <div className="grid grid-cols-1 sm:grid-cols-[minmax(120px,2fr)_minmax(110px,1fr)_auto_auto_auto] gap-2.5 items-end">
         <PropertyName name={name} onCommit={onRename} isValid={isValidName} onValidityChange={onValidityChange} />
         <TypeSelect schema={schema} onChange={onChange} label="Type" />
-        <label className="schema-check">
-          <input type="checkbox" checked={required} onChange={(e) => onRequired(e.target.checked)} />
+        <label className="inline-flex items-center gap-1.5 h-9 text-xs cursor-pointer">
+          <Checkbox checked={required} onCheckedChange={(c) => onRequired(Boolean(c))} />
           Required
         </label>
-        <label className="schema-check">
-          <input
-            type="checkbox"
+        <label className="inline-flex items-center gap-1.5 h-9 text-xs cursor-pointer">
+          <Checkbox
             checked={Array.isArray(schema.type) && schema.type.includes("null")}
-            onChange={(e) => onChange({ ...schema, type: e.target.checked ? [type, "null"] : type })}
+            onCheckedChange={(c) => onChange({ ...schema, type: c ? [type, "null"] : type })}
           />
-          Allow null
+          Nullable
         </label>
-        <button
+        <Button
           type="button"
-          className="icon-button schema-delete"
+          variant="ghost"
+          size="icon-sm"
+          className="text-muted-foreground hover:text-destructive"
           aria-label={`Delete field ${name}`}
-          title={`Delete field ${name}`}
           onClick={onRemove}
         >
-          <Trash2 size={16} aria-hidden="true" />
-        </button>
+          <Trash2 className="size-4" />
+        </Button>
       </div>
       <FieldSettings schema={schema} onChange={onChange} onValidityChange={onValidityChange} />
       {type === "object" && (
-        <div className="schema-nested">
-          <span className="schema-nested-label">Object fields</span>
+        <div className="pl-3 ml-1 border-l-2 border-border space-y-2 pt-1">
+          <span className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wide">Object fields</span>
           <SchemaFields schema={schema} onChange={onChange} strict={strict} onValidityChange={onValidityChange} />
         </div>
       )}
@@ -374,6 +426,7 @@ function FieldCard({
     </div>
   );
 }
+
 function TypeSelect({
   schema,
   onChange,
@@ -384,18 +437,24 @@ function TypeSelect({
   label: string;
 }) {
   return (
-    <label>
-      {label}
-      <select value={typeOf(schema)} onChange={(e) => onChange(changeType(schema, e.target.value))}>
-        {schemaTypes.map((type) => (
-          <option key={type} value={type}>
-            {type}
-          </option>
-        ))}
-      </select>
-    </label>
+    <div className="space-y-1">
+      <Label className="text-[11px] text-muted-foreground">{label}</Label>
+      <Select value={typeOf(schema)} onValueChange={(v) => onChange(changeType(schema, v))}>
+        <SelectTrigger className="h-9 text-xs font-mono">
+          <SelectValue />
+        </SelectTrigger>
+        <SelectContent>
+          {schemaTypes.map((type) => (
+            <SelectItem key={type} value={type} className="font-mono text-xs">
+              {type}
+            </SelectItem>
+          ))}
+        </SelectContent>
+      </Select>
+    </div>
   );
 }
+
 function FieldSettings({
   schema,
   onChange,
@@ -406,12 +465,14 @@ function FieldSettings({
   onValidityChange: DraftReporter;
 }) {
   return (
-    <details className="schema-settings">
-      <summary>Field settings</summary>
-      <div className="schema-settings-body">
-        <label>
-          Field description
-          <input
+    <details className="text-xs">
+      <summary className="cursor-pointer text-muted-foreground hover:text-foreground select-none">
+        Description & allowed values
+      </summary>
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
+        <div className="space-y-1">
+          <Label className="text-[11px] text-muted-foreground">Description</Label>
+          <Input
             value={typeof schema.description === "string" ? schema.description : ""}
             onChange={(e) => {
               const next = { ...schema };
@@ -420,7 +481,7 @@ function FieldSettings({
               onChange(next);
             }}
           />
-        </label>
+        </div>
         {!["object", "array"].includes(typeOf(schema)) && (
           <EnumEditor
             value={schema.enum}
@@ -437,6 +498,7 @@ function FieldSettings({
     </details>
   );
 }
+
 function ArrayItems({
   schema,
   onChange,
@@ -450,17 +512,18 @@ function ArrayItems({
 }) {
   const type = typeOf(schema);
   return (
-    <div className="schema-nested">
-      <span className="schema-nested-label">Array items</span>
-      <div className="schema-item-row">
-        <TypeSelect schema={schema} onChange={onChange} label="Item type" />
-        <label className="schema-check">
-          <input
-            type="checkbox"
+    <div className="pl-3 ml-1 border-l-2 border-border space-y-2 pt-1">
+      <span className="text-[11px] font-semibold text-muted-foreground uppercase tracking-wide">Array items</span>
+      <div className="flex items-end gap-3 flex-wrap">
+        <div className="w-44">
+          <TypeSelect schema={schema} onChange={onChange} label="Item type" />
+        </div>
+        <label className="inline-flex items-center gap-1.5 h-9 text-xs cursor-pointer">
+          <Checkbox
             checked={Array.isArray(schema.type) && schema.type.includes("null")}
-            onChange={(e) => onChange({ ...schema, type: e.target.checked ? [type, "null"] : type })}
+            onCheckedChange={(c) => onChange({ ...schema, type: c ? [type, "null"] : type })}
           />
-          Allow null
+          Nullable
         </label>
       </div>
       <FieldSettings schema={schema} onChange={onChange} onValidityChange={onValidityChange} />
@@ -514,9 +577,10 @@ function PropertyName({
   const [draft, setDraft] = useState(name);
   const [error, setError] = useState(false);
   return (
-    <label>
-      Field name
-      <input
+    <div className="space-y-1">
+      <Label className="text-[11px] text-muted-foreground">Field name</Label>
+      <Input
+        className="font-mono text-xs"
         value={draft}
         aria-invalid={error}
         onChange={(e) => {
@@ -534,10 +598,11 @@ function PropertyName({
           }
         }}
       />
-      {error && <span className="field-error">Choose a unique, non-empty name.</span>}
-    </label>
+      {error && <span className="text-[11px] text-rose-600 dark:text-rose-400">Unique, non-empty name required.</span>}
+    </div>
   );
 }
+
 function EnumEditor({
   value,
   onChange,
@@ -567,9 +632,10 @@ function EnumEditor({
     }
   }
   return (
-    <label>
-      Allowed values (JSON array)
-      <input
+    <div className="space-y-1">
+      <Label className="text-[11px] text-muted-foreground">Allowed values (JSON array)</Label>
+      <Input
+        className="font-mono text-xs"
         value={draft}
         aria-invalid={error}
         onChange={(e) => {
@@ -584,7 +650,7 @@ function EnumEditor({
         onBlur={commit}
         placeholder={'["low", "high"]'}
       />
-      {error && <span className="field-error">Enter a valid JSON array.</span>}
-    </label>
+      {error && <span className="text-[11px] text-rose-600 dark:text-rose-400">Enter a valid JSON array.</span>}
+    </div>
   );
 }

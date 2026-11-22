@@ -109,6 +109,7 @@ class Generation(Contract):
 class RunSpec(Contract):
     """User-selected run settings."""
 
+    name: str = ""
     dataset_ids: list[str] = Field(default_factory=list)
     tags: list[str] = Field(default_factory=list)
     profile_id: str
@@ -161,15 +162,39 @@ class FrozenDataset(Contract):
     input_available: bool
 
 
-class RunView(Contract):
-    """Persisted run metadata with frozen configuration."""
+class LinkedEvaluationSummary(Contract):
+    """Compact summary of an evaluation run linked to an inference run."""
 
     id: str
+    name: str
+    state: str
+    method_id: str
+    method_label: str
+    created_at: str
+    completed: int
+    total: int
+    coverage: float
+    means: dict[str, float | None] = Field(default_factory=dict)
+
+
+class RunView(Contract):
+    """Persisted run metadata with frozen configuration and aggregate metrics."""
+
+    id: str
+    name: str
     state: str
     error: str | None = None
     created_at: str
     updated_at: str
+    profile_name: str = ""
+    model: str = ""
     spec: dict[str, JsonValue]
     completed: int
     total: int
+    error_count: int = 0
+    avg_latency_ms: float | None = None
+    total_prompt_tokens: int = 0
+    total_completion_tokens: int = 0
+    evaluation_count: int = 0
+    linked_evaluations: list[LinkedEvaluationSummary] = Field(default_factory=list)
     datasets: list[FrozenDataset] = Field(default_factory=list)

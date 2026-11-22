@@ -41,7 +41,7 @@ def fixture(root: Path):
         lambda row: ProcessedExample(
             conversation=[{"role": "user", "content": "question"}],
             expected_output=str(row["i"]),
-            segments={"group": "a" if row["i"] < 5 else "b"},
+            segments={"group": "a" if int(str(row["i"])) < 5 else "b"},
         ),
         processor_id="test",
         segments=["group"],
@@ -49,7 +49,7 @@ def fixture(root: Path):
     stamp = now()
     with catalog_connection(root) as db:
         db.execute(
-            "INSERT INTO inference_runs VALUES (?, 'completed', ?, ?, '{}', 10, NULL)",
+            "INSERT INTO inference_runs VALUES (?, 'source run', 'completed', ?, ?, '{}', 10, NULL)",
             ("source", stamp, stamp),
         )
         db.execute(
@@ -237,8 +237,8 @@ def test_judge_wire_and_invalid_result(tmp_path):
             self.end_headers()
             self.wfile.write(payload)
 
-        def log_message(self, *args):
-            pass
+        def log_message(self, format: str, *args: object) -> None:
+            _ = (format, args)
 
     server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)

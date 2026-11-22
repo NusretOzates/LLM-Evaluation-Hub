@@ -1,11 +1,14 @@
-import { Check, ChevronDown, ChevronUp, Copy } from "lucide-react";
+import { Check, ChevronDown, ChevronUp, Copy, Wrench } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Link } from "react-router";
-import type { ExamplePage, Message } from "../../catalog-types";
-import { AvailableTools } from "../../shared/available-tools";
+import { Badge } from "~/components/ui/badge";
+import { Button } from "~/components/ui/button";
+import { ConversationView } from "~/components/workbench/conversation-view";
+import { JsonCodeBlock } from "~/components/workbench/json-block";
+import type { ExamplePage } from "../../catalog-types";
 import { useShortcut } from "../../shared/browser";
 import { formatCount } from "../../shared/format";
-import { callText, isJsonText, messageText, formatValue } from "./model";
+import { formatValue } from "./model";
 
 export function RowViewer({
   go,
@@ -36,16 +39,18 @@ export function RowViewer({
 
   if (example === undefined || selected === null) {
     return (
-      <section aria-label="Row" className="viewer">
-        <div className="viewer-empty">
-          {page.total === 0 ? (
-            <p>This dataset has no stored rows.</p>
-          ) : (
-            <p>
-              This page is past the last row. <Link to="?offset=0">Go to the first row.</Link>
-            </p>
-          )}
-        </div>
+      <section aria-label="Row" className="flex flex-1 items-center justify-center p-8 text-sm text-muted-foreground">
+        {page.total === 0 ? (
+          <p>This dataset has no stored rows.</p>
+        ) : (
+          <p>
+            This page is past the last row.{" "}
+            <Link to="?offset=0" className="text-primary underline">
+              Go to the first row
+            </Link>
+            .
+          </p>
+        )}
       </section>
     );
   }
@@ -53,29 +58,43 @@ export function RowViewer({
   const segments = Object.entries(example.segments);
   const extras = Object.entries(example.extras);
   const tools = example.tools ?? [];
+
   return (
-    <section aria-labelledby="row-title" className="viewer">
-      <header className="viewer-bar">
-        <h2 id="row-title" tabIndex={-1}>
-          Example <span className="mono">{formatCount(selected)}</span>
-          <span className="muted"> of {formatCount(page.total)}</span>
-        </h2>
-        <div className="viewer-actions">
-          <fieldset className="view-mode" aria-label="Example display">
+    <section aria-labelledby="row-title" className="flex flex-col flex-1 min-w-0 min-h-0 bg-background">
+      <header className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-5 py-2.5 shrink-0 bg-card/40">
+        <div className="flex items-center gap-2">
+          <h2 id="row-title" tabIndex={-1} className="text-sm font-semibold">
+            Example <span className="font-mono text-primary">#{formatCount(selected)}</span>
+            <span className="text-muted-foreground font-normal"> of {formatCount(page.total)}</span>
+          </h2>
+        </div>
+
+        <div className="flex items-center gap-1.5">
+          <div className="inline-flex rounded-md border border-border bg-muted/50 p-0.5">
             <button
               type="button"
-              className="button-ghost button-small"
-              aria-pressed={!raw}
               onClick={() => setRaw(false)}
+              className={`rounded px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                !raw ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground"
+              }`}
             >
               Rendered
             </button>
-            <button type="button" className="button-ghost button-small" aria-pressed={raw} onClick={() => setRaw(true)}>
+            <button
+              type="button"
+              onClick={() => setRaw(true)}
+              className={`rounded px-2.5 py-1 text-xs font-medium transition-colors cursor-pointer ${
+                raw ? "bg-background text-foreground shadow-xs" : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
               JSON
             </button>
-          </fieldset>
-          <button
-            className="button-ghost button-small"
+          </div>
+
+          <Button
+            variant="outline"
+            size="sm"
+            className="h-7.5 px-2.5 text-xs"
             onClick={() => {
               void Promise.resolve()
                 .then(() => navigator.clipboard.writeText(JSON.stringify(example, null, 2)))
@@ -84,137 +103,110 @@ export function RowViewer({
                   () => setCopyState("failed"),
                 );
             }}
-            type="button"
           >
-            {copyState === "copied" ? (
-              <Check aria-hidden="true" size={13} strokeWidth={2} />
-            ) : (
-              <Copy aria-hidden="true" size={13} strokeWidth={1.75} />
-            )}
-            {copyState === "copied" ? "Copied" : copyState === "failed" ? "Copy failed" : "Copy"}
-          </button>
-          <span className="divider" />
-          <button
-            aria-label="Previous row"
-            className="icon-button"
-            disabled={selected <= 1}
-            onClick={() => go(selected - 1)}
-            title="Previous row (k)"
-            type="button"
-          >
-            <ChevronUp aria-hidden="true" size={15} strokeWidth={1.75} />
-          </button>
-          <button
-            aria-label="Next row"
-            className="icon-button"
-            disabled={selected >= page.total}
-            onClick={() => go(selected + 1)}
-            title="Next row (j)"
-            type="button"
-          >
-            <ChevronDown aria-hidden="true" size={15} strokeWidth={1.75} />
-          </button>
-          <span className="sr-only" role="status">
-            {copyState === "failed" ? "Clipboard unavailable. Use JSON view to select the text." : ""}
-          </span>
+            {copyState === "copied" ? <Check className="size-3 text-emerald-500" /> : <Copy className="size-3" />}
+            {copyState === "copied" ? "Copied" : copyState === "failed" ? "Failed" : "Copy"}
+          </Button>
+
+          <div className="flex items-center gap-1 ml-1">
+            <Button
+              aria-label="Previous row"
+              variant="outline"
+              size="icon-sm"
+              className="size-7.5"
+              disabled={selected <= 1}
+              onClick={() => go(selected - 1)}
+              title="Previous row (k)"
+            >
+              <ChevronUp className="size-3.5" />
+            </Button>
+            <Button
+              aria-label="Next row"
+              variant="outline"
+              size="icon-sm"
+              className="size-7.5"
+              disabled={selected >= page.total}
+              onClick={() => go(selected + 1)}
+              title="Next row (j)"
+            >
+              <ChevronDown className="size-3.5" />
+            </Button>
+          </div>
         </div>
       </header>
-      {segments.length === 0 ? null : (
-        <dl className="segments">
+
+      {segments.length > 0 && (
+        <div className="flex flex-wrap items-center gap-1.5 border-b border-border/70 px-5 py-2 bg-muted/20 shrink-0">
           {segments.map(([key, value]) => (
-            <div key={key}>
-              <dt>{key}</dt>
-              <dd className="mono">{value}</dd>
-            </div>
+            <Badge key={key} variant="outline" className="font-mono text-[11px]">
+              <span className="text-muted-foreground mr-1">{key}:</span>
+              {value}
+            </Badge>
           ))}
-        </dl>
+        </div>
       )}
-      <div className="viewer-body" ref={bodyRef}>
+
+      <div className="flex-1 overflow-y-auto p-5 space-y-5" ref={bodyRef}>
         {raw ? (
-          <pre className="raw mono">{JSON.stringify(example, null, 2)}</pre>
+          <JsonCodeBlock title={`Example #${selected}`} value={example} maxHeight="max-h-none" />
         ) : (
           <>
-            <article aria-labelledby="conversation-heading" className="example">
-              <h3 id="conversation-heading">Conversation</h3>
-              {example.conversation.map((message, turn) => (
-                <MessageView key={`${message.role}-${turn}`} message={message} />
-              ))}
-            </article>
-            {example.expected_output === null || example.expected_output === undefined ? null : (
-              <section className="expected" aria-labelledby="expected-heading">
-                <h3 id="expected-heading">Expected output</h3>
+            <div className="space-y-2">
+              <h3 className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Conversation</h3>
+              <ConversationView conversation={example.conversation} />
+            </div>
+
+            {example.expected_output !== null && example.expected_output !== undefined && (
+              <section className="rounded-lg border border-emerald-500/25 bg-emerald-500/[0.04] p-3.5 space-y-1.5">
+                <h3 className="text-[11px] font-semibold uppercase tracking-wider text-emerald-700 dark:text-emerald-300">
+                  Expected Output
+                </h3>
                 {typeof example.expected_output === "string" ? (
-                  <p>{example.expected_output}</p>
+                  <p className="text-sm whitespace-pre-wrap break-words">{example.expected_output}</p>
                 ) : (
-                  <pre className="mono">{formatValue(example.expected_output)}</pre>
+                  <pre className="text-xs font-mono whitespace-pre-wrap break-words">
+                    {formatValue(example.expected_output)}
+                  </pre>
                 )}
               </section>
             )}
-            {extras.length === 0 ? null : (
-              <section aria-labelledby="extras-heading" className="extras-card">
-                <h3 id="extras-heading">Extras</h3>
-                <dl>
+
+            {extras.length > 0 && (
+              <section className="rounded-lg border border-border bg-card p-3.5 space-y-2.5">
+                <h3 className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">Extras</h3>
+                <dl className="space-y-2.5 text-xs">
                   {extras.map(([key, value]) => (
-                    <div key={key}>
-                      <dt className="mono">{key}</dt>
+                    <div key={key} className="space-y-1">
+                      <dt className="font-mono font-semibold text-muted-foreground">{key}</dt>
                       <dd>
-                        {typeof value === "string" ? <p>{value}</p> : <pre className="mono">{formatValue(value)}</pre>}
+                        {typeof value === "string" ? (
+                          <p className="text-sm whitespace-pre-wrap break-words">{value}</p>
+                        ) : (
+                          <pre className="rounded bg-muted/50 p-2 font-mono text-xs whitespace-pre-wrap break-words">
+                            {formatValue(value)}
+                          </pre>
+                        )}
                       </dd>
                     </div>
                   ))}
                 </dl>
               </section>
             )}
-            <AvailableTools className="inspector-tools" key={selected} tools={tools} />
+
+            {tools.length > 0 && (
+              <details className="rounded-lg border border-border bg-card p-3.5">
+                <summary className="cursor-pointer flex items-center gap-2 text-xs font-semibold select-none">
+                  <Wrench className="size-3.5 text-primary" />
+                  Available Tools ({tools.length})
+                </summary>
+                <div className="pt-3">
+                  <JsonCodeBlock value={tools} maxHeight="max-h-72" />
+                </div>
+              </details>
+            )}
           </>
         )}
       </div>
     </section>
-  );
-}
-
-function MessageView({ message }: { message: Message }) {
-  const text = typeof message.content === "string" ? message.content : messageText(message.content);
-  const toolCalls =
-    message.role === "assistant" && message.tool_calls && message.tool_calls.length > 0 ? message.tool_calls : null;
-  const structured = message.role === "tool" && text !== null && isJsonText(text);
-  if (message.role === "system" && text === null && toolCalls === null) return null;
-  if (message.role === "system" && text !== null) {
-    return (
-      <details className="system-fold">
-        <summary>
-          <span className="turn-role mono">system</span>
-          <span className="system-preview">{text === "" ? "Empty message" : text.replace(/\s+/g, " ")}</span>
-        </summary>
-        <p>{text}</p>
-      </details>
-    );
-  }
-  return (
-    <div className="turn" data-role={message.role}>
-      <span className="turn-role mono">
-        {message.role}
-        {message.role === "tool" && typeof message.name === "string" ? (
-          <span className="turn-name">{message.name}</span>
-        ) : null}
-      </span>
-      <div className="turn-body">
-        {text === null && toolCalls === null ? <p className="turn-empty">No content</p> : null}
-        {message.role === "assistant" && typeof message.thinking === "string" && message.thinking !== "" ? (
-          <details className="thinking">
-            <summary>Thinking</summary>
-            <p>{message.thinking}</p>
-          </details>
-        ) : null}
-        {text === null ? null : structured ? <code className="call mono">{text}</code> : <p>{text}</p>}
-        {toolCalls === null
-          ? null
-          : toolCalls.map((call, index) => (
-              <code className="call mono" key={index}>
-                {callText(call)}
-              </code>
-            ))}
-      </div>
-    </div>
   );
 }

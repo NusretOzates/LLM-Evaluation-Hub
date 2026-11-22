@@ -1,29 +1,39 @@
-import { Clock3 } from "lucide-react";
+import { Clock3, Plus } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Link, useRevalidator } from "react-router";
-import { StatusLabel } from "../../shared/controls";
+import { Alert, AlertDescription } from "~/components/ui/alert";
+import { Button } from "~/components/ui/button";
+import { Card } from "~/components/ui/card";
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "~/components/ui/table";
+import { EmptyStateCard } from "~/components/workbench/empty-state";
+import { PageHeader } from "~/components/workbench/page-header";
+import { StatusBadge } from "~/components/workbench/status-badge";
 import { CatalogAlert } from "../../shared/feedback";
-import type { ImportJob } from "./contracts";
-import { listImports } from "./transport";
 import type { Route } from "./+types/list";
+import { listImports } from "./transport";
 
 export function meta() {
-  return [{ title: "Dataset imports · Evaluation hub" }];
+  return [{ title: "Imports · Eval Hub" }];
 }
+
 export async function clientLoader({ request }: Route.ClientLoaderArgs) {
   return { jobs: await listImports(request.signal) };
 }
+
 export default function ImportList({ loaderData }: Route.ComponentProps) {
   const [jobs, setJobs] = useState(loaderData.jobs);
   const [error, setError] = useState<string | null>(null);
   const { revalidate } = useRevalidator();
+
   const completedImports = jobs
     .filter((job) => job.state === "succeeded")
     .map((job) => job.id)
     .join(",");
+
   useEffect(() => {
     if (completedImports) void revalidate();
   }, [completedImports, revalidate]);
+
   useEffect(() => {
     let active = true;
     let timer: ReturnType<typeof setTimeout>;
@@ -39,102 +49,103 @@ export default function ImportList({ loaderData }: Route.ComponentProps) {
       }
       if (active) timer = setTimeout(() => void refresh(), 4000);
     };
-    timer = setTimeout(() => void refresh(), 1000);
+    timer = setTimeout(() => void refresh(), 1500);
     return () => {
       active = false;
       clearTimeout(timer);
     };
   }, []);
+
   return (
-    <div className="page">
-      <header className="topbar">
-        <div className="title-row">
-          <h1>Dataset imports</h1>
-          <span className="title-count mono">{jobs.length}</span>
-        </div>
-        <Link className="button-ghost button-small" to="/dataset-imports/new">
-          Add dataset
-        </Link>
-      </header>
-      <div className="page-body import-jobs">
-        {error ? (
-          <p className="alert" role="alert">
-            {error}
-          </p>
-        ) : null}
-        {jobs.length === 0 ? (
-          <div className="empty-state">
-            <Clock3 size={20} />
-            <h2>No import jobs</h2>
-            <p>Submitted dataset imports will appear here.</p>
-            <Link className="button-ghost" to="/dataset-imports/new">
-              Add dataset
+    <div className="flex flex-col flex-1 min-h-0">
+      <PageHeader
+        title="Dataset Imports"
+        count={jobs.length}
+        description="History and live status of Hugging Face dataset import jobs."
+        actions={
+          <Button asChild size="sm">
+            <Link to="/imports/new">
+              <Plus className="size-3.5" />
+              Import dataset
             </Link>
-          </div>
+          </Button>
+        }
+      />
+
+      <div className="flex-1 p-6 space-y-4 max-w-[1360px] w-full mx-auto">
+        {error && (
+          <Alert variant="destructive">
+            <AlertDescription>{error}</AlertDescription>
+          </Alert>
+        )}
+
+        {jobs.length === 0 ? (
+          <EmptyStateCard
+            icon={Clock3}
+            title="No import jobs"
+            description="Submitted dataset imports will appear here with row-level progress."
+            action={
+              <Button asChild size="sm">
+                <Link to="/imports/new">
+                  <Plus className="size-3.5" />
+                  Import dataset
+                </Link>
+              </Button>
+            }
+          />
         ) : (
-          <div className="table-wrap">
-            <ul className="job-cards">
-              {jobs.map((job) => (
-                <li key={job.id}>
-                  <Link to={`/dataset-imports/${job.id}`}>{job.name}</Link>
-                  <p>
-                    <StatusLabel status={job.state} /> · {job.phase}
-                  </p>
-                  <p>
-                    {job.rows_loaded} loaded · {job.rows_kept} kept · {job.rows_dropped} skipped
-                  </p>
-                  <p>Updated {new Date(job.updated_at).toLocaleString()}</p>
-                </li>
-              ))}
-            </ul>
-            <table className="dataset-table job-table">
-              <caption className="sr-only">Dataset import jobs</caption>
-              <thead>
-                <tr>
-                  <th scope="col">Dataset</th>
-                  <th scope="col">State</th>
-                  <th scope="col">Progress</th>
-                  <th scope="col">Updated</th>
-                </tr>
-              </thead>
-              <tbody>
+          <Card>
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Dataset</TableHead>
+                  <TableHead>Status</TableHead>
+                  <TableHead>Phase</TableHead>
+                  <TableHead>Progress</TableHead>
+                  <TableHead className="text-right">Updated</TableHead>
+                </TableRow>
+              </TableHeader>
+              <TableBody>
                 {jobs.map((job) => (
-                  <JobTableRow job={job} key={job.id} />
+                  <TableRow key={job.id}>
+                    <TableCell>
+                      <Link
+                        to={`/imports/${encodeURIComponent(job.id)}`}
+                        className="font-semibold text-foreground hover:text-primary transition-colors"
+                      >
+                        {job.name}
+                      </Link>
+                    </TableCell>
+                    <TableCell>
+                      <StatusBadge status={job.state} />
+                    </TableCell>
+                    <TableCell className="text-xs text-muted-foreground">{job.phase}</TableCell>
+                    <TableCell className="font-mono text-xs tabular-nums">
+                      {job.rows_loaded.toLocaleString()} loaded ·{" "}
+                      <span className="text-emerald-600 dark:text-emerald-400">
+                        {job.rows_kept.toLocaleString()} kept
+                      </span>{" "}
+                      · {job.rows_dropped.toLocaleString()} skipped
+                    </TableCell>
+                    <TableCell className="text-right font-mono text-xs text-muted-foreground">
+                      {new Date(job.updated_at).toLocaleString()}
+                    </TableCell>
+                  </TableRow>
                 ))}
-              </tbody>
-            </table>
-          </div>
+              </TableBody>
+            </Table>
+          </Card>
         )}
       </div>
     </div>
   );
 }
-function JobTableRow({ job }: { job: ImportJob }) {
-  return (
-    <tr>
-      <th scope="row">
-        <Link className="row-link" to={`/dataset-imports/${job.id}`}>
-          {job.name}
-        </Link>
-      </th>
-      <td>
-        <StatusLabel status={job.state} />
-        <span className="cell-sub">{job.phase}</span>
-      </td>
-      <td className="mono">
-        {job.rows_loaded} loaded · {job.rows_kept} kept · {job.rows_dropped} skipped
-      </td>
-      <td className="num muted">{new Date(job.updated_at).toLocaleString()}</td>
-    </tr>
-  );
-}
+
 export function ErrorBoundary({ error }: Route.ErrorBoundaryProps) {
   return (
-    <div className="page">
-      <header className="topbar">
-        <h1>Dataset imports</h1>
-      </header>
-      <div className="page-body">
+    <div className="flex flex-col flex-1 min-h-0">
+      <PageHeader title="Dataset Imports" />
+      <div className="p-6">
         <CatalogAlert error={error} />
       </div>
     </div>

@@ -1,14 +1,29 @@
-import { containDialogFocus } from "../../shared/dialog";
-import { DatasetMenu } from "../../shared/dataset-menu";
-import { ChevronRight, List, PanelRight } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { List, PanelRight, Play, SlidersHorizontal } from "lucide-react";
+import { useEffect, useState } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router";
+import { toast } from "sonner";
+import { Button } from "~/components/ui/button";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "~/components/ui/dialog";
+import { Separator } from "~/components/ui/separator";
+import { Sheet, SheetContent, SheetHeader, SheetTitle } from "~/components/ui/sheet";
+import { Tabs, TabsContent, TabsList, TabsTrigger } from "~/components/ui/tabs";
+import { PageHeader } from "~/components/workbench/page-header";
 import type { Dataset, ExamplePage, TagNode } from "../../catalog-types";
 import { useShortcut, useStoredFlag } from "../../shared/browser";
+import { DatasetMenu } from "../../shared/dataset-menu";
+import { OutputEditor } from "../../shared/output-editor";
+import { api, defaultOutput, type Output } from "../inference/api";
+import { DatasetActivity, Details, Summary, TagManager } from "./metadata";
 import { PAGE_SIZE, selectedRow } from "./model";
 import { RowIndex } from "./rows";
 import { RowViewer } from "./viewer";
-import { Summary, TagManager, Details } from "./metadata";
 
 export function DatasetInspector({
   dataset,
@@ -20,154 +35,202 @@ export function DatasetInspector({
   tags: Record<string, TagNode>;
 }) {
   const [params] = useSearchParams();
-  const [narrow, setNarrow] = useState(
-    () => typeof window !== "undefined" && window.matchMedia("(max-width: 767px)").matches,
-  );
-  const gridRef = useRef<HTMLDivElement>(null);
-  const [gridWidth, setGridWidth] = useState(Number.POSITIVE_INFINITY);
-  useEffect(() => {
-    const grid = gridRef.current;
-    if (!grid) return;
-    const observer = new ResizeObserver(([entry]) => {
-      if (entry) setGridWidth(entry.contentRect.width);
-    });
-    observer.observe(grid);
-    return () => observer.disconnect();
-  }, []);
-  const [sheet, setSheet] = useState<"examples" | "details" | null>(null);
-  const examplesDialog = useRef<HTMLDialogElement>(null);
-  const detailsDialog = useRef<HTMLDialogElement>(null);
-  useEffect(() => {
-    const media = matchMedia("(max-width: 767px)");
-    const update = () => setNarrow(media.matches);
-    media.addEventListener("change", update);
-    return () => media.removeEventListener("change", update);
-  }, []);
-  useEffect(() => {
-    if (sheet === "examples") examplesDialog.current?.showModal();
-    else examplesDialog.current?.close();
-    if (sheet === "details") detailsDialog.current?.showModal();
-    else detailsDialog.current?.close();
-  }, [sheet]);
   const navigate = useNavigate();
-  const [showDetails, setShowDetails] = useStoredFlag("dataset-aside", false);
+  const [showDetails, setShowDetails] = useStoredFlag("dataset-aside", true);
   const [showIndex, setShowIndex] = useStoredFlag("dataset-index", true);
+  const [mobileSheet, setMobileSheet] = useState<"rows" | "details" | null>(null);
+
+  // Output format dialog state
+  const [outputOpen, setOutputOpen] = useState(false);
+  const [output, setOutput] = useState<Output>(defaultOutput);
+  const [outputValid, setOutputValid] = useState(true);
+  const [savingOutput, setSavingOutput] = useState(false);
+  const [outputError, setOutputError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!outputOpen) return;
+    setOutputError(null);
+    api
+      .output(dataset.id)
+      .then(setOutput)
+      .catch((e: Error) => setOutputError(e.message));
+  }, [dataset.id, outputOpen]);
+
   const selected = selectedRow(page, params.get("row"));
-  const indexOverlay = narrow || gridWidth < 704;
-  const detailsOverlay = narrow || gridWidth < 1048;
-  useShortcut("]", () =>
-    detailsOverlay ? setSheet((value) => (value === "details" ? null : "details")) : setShowDetails((value) => !value),
-  );
-  useShortcut("\\", () =>
-    indexOverlay ? setSheet((value) => (value === "examples" ? null : "examples")) : setShowIndex((value) => !value),
-  );
+
+  useShortcut("]", () => setShowDetails((value) => !value));
+  useShortcut("\\", () => setShowIndex((value) => !value));
 
   function go(row: number) {
     if (row < 1 || row > page.total) return;
     const offset = Math.floor((row - 1) / PAGE_SIZE) * PAGE_SIZE;
     navigate(`?offset=${offset}&row=${row}`, { replace: true, preventScrollReset: true });
-    if (indexOverlay) {
-      setSheet(null);
-      requestAnimationFrame(() => document.getElementById("row-title")?.focus());
+    setMobileSheet(null);
+  }
+
+  async function saveOutput() {
+    setSavingOutput(true);
+    setOutputError(null);
+    try {
+      setOutput(await api.saveOutput(dataset.id, output));
+      setOutputOpen(false);
+      toast.success("Default output format saved");
+    } catch (e) {
+      setOutputError(e instanceof Error ? e.message : "Could not save output format.");
+    } finally {
+      setSavingOutput(false);
     }
   }
 
-  return (
-    <div className="page">
-      <header className="topbar">
-        <nav aria-label="Breadcrumb" className="crumbs">
-          <Link to="/datasets">Datasets</Link>
-          <ChevronRight aria-hidden="true" size={14} strokeWidth={1.75} />
-          <h1>{dataset.name}</h1>
-        </nav>
-        <Summary dataset={dataset} />
-        <Link
-          className="control-button control-button-secondary"
-          to={`/dataset-ids/${encodeURIComponent(dataset.id)}/output-format`}
-        >
-          Output settings
-        </Link>
-        <DatasetMenu dataset={dataset} />
-        <button
-          aria-label="Row list"
-          aria-pressed={indexOverlay ? sheet === "examples" : showIndex}
-          className="icon-button topbar-toggle"
-          onClick={() => (indexOverlay ? setSheet("examples") : setShowIndex((value) => !value))}
-          title="Row list (\\)"
-          type="button"
-        >
-          <List aria-hidden="true" size={15} strokeWidth={1.75} />
-        </button>
-        <button
-          aria-label="Dataset details"
-          aria-pressed={detailsOverlay ? sheet === "details" : showDetails}
-          className="icon-button"
-          onClick={() => (detailsOverlay ? setSheet("details") : setShowDetails((value) => !value))}
-          title="Dataset details (])"
-          type="button"
-        >
-          <PanelRight aria-hidden="true" size={15} strokeWidth={1.75} />
-        </button>
-      </header>
-      <div
-        ref={gridRef}
-        className="inspector"
-        data-details={showDetails && !detailsOverlay}
-        data-index={showIndex && !indexOverlay}
-        data-compact={gridWidth < 1048}
-      >
-        {showIndex && !indexOverlay ? (
-          <RowIndex key={`${dataset.id}:${page.offset}`} go={go} page={page} selected={selected} />
-        ) : null}
-        <RowViewer go={go} page={page} selected={selected} />
-        {showDetails && !detailsOverlay ? (
-          <aside aria-label="Dataset details" className="aside">
-            <TagManager dataset={dataset} tags={tags} />
-            <Details dataset={dataset} />
-          </aside>
-        ) : null}
+  const asideBody = (
+    <Tabs defaultValue="details" className="flex flex-col flex-1 min-h-0">
+      <div className="px-3.5 pt-3 shrink-0">
+        <TabsList className="w-full">
+          <TabsTrigger value="details" className="flex-1 text-xs">
+            Details
+          </TabsTrigger>
+          <TabsTrigger value="activity" className="flex-1 text-xs">
+            Activity
+          </TabsTrigger>
+        </TabsList>
       </div>
-      {indexOverlay ? (
-        <dialog
-          onKeyDown={containDialogFocus}
-          aria-label="Examples"
-          className="inspector-sheet"
-          ref={examplesDialog}
-          onCancel={(event) => {
-            event.preventDefault();
-            setSheet(null);
-          }}
-        >
-          <button type="button" onClick={() => setSheet(null)}>
-            Close examples
-          </button>
-          {sheet === "examples" && (
+      <TabsContent value="details" className="flex-1 overflow-y-auto px-3.5 pb-4 space-y-5 mt-3">
+        <TagManager dataset={dataset} tags={tags} />
+        <Separator />
+        <Details dataset={dataset} />
+      </TabsContent>
+      <TabsContent value="activity" className="flex-1 overflow-y-auto px-3.5 pb-4 mt-3">
+        <DatasetActivity datasetId={dataset.id} />
+      </TabsContent>
+    </Tabs>
+  );
+
+  return (
+    <div className="flex flex-col flex-1 min-h-0">
+      <PageHeader
+        breadcrumbs={[{ label: "Datasets", to: "/datasets" }, { label: dataset.name }]}
+        title={dataset.name}
+        actions={
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <div className="hidden xl:block mr-2">
+              <Summary dataset={dataset} />
+            </div>
+            <Button variant="outline" size="sm" onClick={() => setOutputOpen(true)}>
+              <SlidersHorizontal className="size-3.5" />
+              Output format
+            </Button>
+            <Button asChild size="sm">
+              <Link to={`/inference/new?dataset=${encodeURIComponent(dataset.id)}`}>
+                <Play className="size-3.5" />
+                Run inference
+              </Link>
+            </Button>
+            <DatasetMenu dataset={dataset} showInspect={false} />
+            <Button
+              variant={showIndex ? "secondary" : "ghost"}
+              size="icon-sm"
+              aria-label="Toggle row list"
+              title="Toggle row list (\)"
+              className="hidden md:inline-flex"
+              onClick={() => setShowIndex((v) => !v)}
+            >
+              <List className="size-4" />
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              aria-label="Open row list"
+              className="md:hidden"
+              onClick={() => setMobileSheet("rows")}
+            >
+              <List className="size-4" />
+            </Button>
+            <Button
+              variant={showDetails ? "secondary" : "ghost"}
+              size="icon-sm"
+              aria-label="Toggle dataset details"
+              title="Toggle details & activity (])"
+              className="hidden lg:inline-flex"
+              onClick={() => setShowDetails((v) => !v)}
+            >
+              <PanelRight className="size-4" />
+            </Button>
+            <Button
+              variant="ghost"
+              size="icon-sm"
+              aria-label="Open dataset details"
+              className="lg:hidden"
+              onClick={() => setMobileSheet("details")}
+            >
+              <PanelRight className="size-4" />
+            </Button>
+          </div>
+        }
+      />
+
+      <div className="flex flex-1 min-h-0 overflow-hidden">
+        {showIndex && (
+          <div className="hidden md:flex w-72 shrink-0 flex-col min-h-0">
             <RowIndex key={`${dataset.id}:${page.offset}`} go={go} page={page} selected={selected} />
+          </div>
+        )}
+
+        <RowViewer go={go} page={page} selected={selected} />
+
+        {showDetails && (
+          <aside
+            aria-label="Dataset details"
+            className="hidden lg:flex w-80 shrink-0 flex-col min-h-0 border-l border-border bg-card/50"
+          >
+            {asideBody}
+          </aside>
+        )}
+      </div>
+
+      {/* Mobile sheets */}
+      <Sheet open={mobileSheet === "rows"} onOpenChange={(o) => !o && setMobileSheet(null)}>
+        <SheetContent side="left" className="p-0 w-80">
+          <SheetHeader className="sr-only">
+            <SheetTitle>Rows</SheetTitle>
+          </SheetHeader>
+          <RowIndex key={`${dataset.id}:${page.offset}`} go={go} page={page} selected={selected} />
+        </SheetContent>
+      </Sheet>
+
+      <Sheet open={mobileSheet === "details"} onOpenChange={(o) => !o && setMobileSheet(null)}>
+        <SheetContent side="right" className="p-0 w-80">
+          <SheetHeader className="px-4 py-3 border-b border-border">
+            <SheetTitle>Dataset Details & Activity</SheetTitle>
+          </SheetHeader>
+          {asideBody}
+        </SheetContent>
+      </Sheet>
+
+      {/* Inline Output Format Dialog */}
+      <Dialog open={outputOpen} onOpenChange={setOutputOpen}>
+        <DialogContent className="max-w-xl">
+          <DialogHeader>
+            <DialogTitle>Default Output Format</DialogTitle>
+            <DialogDescription>
+              Used as the default structured output schema when running inference on <strong>{dataset.name}</strong>.
+            </DialogDescription>
+          </DialogHeader>
+          {outputError && (
+            <p role="alert" className="text-xs text-rose-600 dark:text-rose-400">
+              {outputError}
+            </p>
           )}
-        </dialog>
-      ) : null}
-      {detailsOverlay ? (
-        <dialog
-          onKeyDown={containDialogFocus}
-          aria-label="Dataset details"
-          className="inspector-sheet"
-          ref={detailsDialog}
-          onCancel={(event) => {
-            event.preventDefault();
-            setSheet(null);
-          }}
-        >
-          <button type="button" onClick={() => setSheet(null)}>
-            Close details
-          </button>
-          {sheet === "details" && (
-            <aside aria-label="Dataset details" className="aside">
-              <TagManager dataset={dataset} tags={tags} />
-              <Details dataset={dataset} />
-            </aside>
-          )}
-        </dialog>
-      ) : null}
+          <OutputEditor value={output} onChange={setOutput} onValidityChange={setOutputValid} />
+          <DialogFooter>
+            <Button variant="outline" onClick={() => setOutputOpen(false)}>
+              Cancel
+            </Button>
+            <Button loading={savingOutput} disabled={!outputValid} onClick={() => void saveOutput()}>
+              Save output format
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
