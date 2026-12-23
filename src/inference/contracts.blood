@@ -1,0 +1,374 @@
+/// Inference connection profiles, output formats, generation parameters, row results,
+/// and request/response payload parsers.
+namespace hub.inference
+
+@derive(sql.Row)
+priv struct PayloadRow {
+    pub payload: str
+}
+
+@derive(sql.Row)
+priv struct IdRow {
+    pub id: str
+}
+
+@derive(sql.Row)
+priv struct RunSqlRow {
+    pub id: str
+    pub name: str
+    pub state: str
+    pub created_at: str
+    pub updated_at: str
+    pub spec: str
+    pub total: i64
+    pub error: Option<str>
+}
+
+@derive(sql.Row)
+priv struct RunDatasetSqlRow {
+    pub dataset_id: str
+    pub name: str
+    pub rows_kept: i64
+    pub output_format: str
+    pub snapshot_format_version: i64
+}
+
+@derive(sql.Row)
+priv struct ResultKeyRow {
+    pub dataset_id: str
+    pub ordinal: i64
+}
+
+@derive(sql.Row)
+priv struct EvalRunBriefRow {
+    pub id: str
+    pub state: str
+    pub settings: str
+    pub total: i64
+    pub created_at: str
+}
+
+@derive(sql.Row)
+priv struct EvalResBriefRow {
+    pub status: str
+    pub scores: Option<str>
+}
+
+/// Saved OpenAI-compatible model endpoint configuration and reasoning/token field mapping.
+pub struct ConnectionProfile {
+    pub id: str
+    pub name: str
+    pub base_url: str
+    pub model: str
+    pub api_key_env: Option<str>
+    pub reasoning_mode: str
+    pub effort_levels: Vec<str>
+    pub effort_path: str
+    pub thinking_path: str
+    pub max_tokens_field: str
+}
+
+/// Expected model output structure (`text`, `json_object`, or `json_schema` with optional strictness).
+pub struct OutputFormat {
+    pub kind: str
+    pub schema: Option<std.json.Value>
+    pub strict: bool
+}
+
+/// Decoding, reasoning, and advanced pass-through generation parameters for an inference request.
+pub struct Generation {
+    pub max_tokens: Option<i64>
+    pub temperature: Option<f64>
+    pub top_p: Option<f64>
+    pub seed: Option<i64>
+    pub effort: Option<str>
+    pub thinking: Option<bool>
+    pub advanced: std.json.Value
+}
+
+/// Recorded outcome of a single model inference call (parsed content, tool calls, usage, latency, errors).
+pub struct RowResult {
+    pub dataset_id: str
+    pub ordinal: i64
+    pub source_index: i64
+    pub status: str
+    pub raw_response: Option<std.json.Value> = .None
+    pub content: Option<str> = .None
+    pub tool_calls: Option<std.json.Value> = .None
+    pub parsed: Option<std.json.Value> = .None
+    pub validation_errors: Vec<str> = []
+    pub finish_reason: Option<str> = .None
+    pub usage: Option<std.json.Value> = .None
+    pub latency_ms: Option<f64> = .None
+    pub attempts: i64 = 0
+    pub error: Option<str> = .None
+}
+
+/// Returns the default plain-text [[OutputFormat]].
+pub fn default_output_format() -> OutputFormat {
+    OutputFormat { kind: "text", schema: .None, strict: true }
+}
+
+/// Returns an empty [[Generation]] configuration using endpoint defaults.
+pub fn default_generation() -> Generation {
+    Generation {
+        max_tokens: .None,
+        temperature: .None,
+        top_p: .None,
+        seed: .None,
+        effort: .None,
+        thinking: .None,
+        advanced: hub.util.j_empty_obj(),
+    }
+}
+
+/// Serializes a [[ConnectionProfile]] to JSON.
+pub fn ConnectionProfile.to_json_value(p: ConnectionProfile) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", hub.util.j_str(p.id))
+    o.push("name", hub.util.j_str(p.name))
+    o.push("base_url", hub.util.j_str(p.base_url))
+    o.push("model", hub.util.j_str(p.model))
+    o.push("api_key_env", hub.util.j_opt_str(p.api_key_env))
+    o.push("reasoning_mode", hub.util.j_str(p.reasoning_mode))
+    o.push("effort_levels", hub.util.j_str_list(p.effort_levels))
+    o.push("effort_path", hub.util.j_str(p.effort_path))
+    o.push("thinking_path", hub.util.j_str(p.thinking_path))
+    o.push("max_tokens_field", hub.util.j_str(p.max_tokens_field))
+    o.finish()
+}
+
+/// Serializes an [[OutputFormat]] to JSON.
+pub fn OutputFormat.to_json_value(f: OutputFormat) -> std.json.Value {
+    let o = std.json.object()
+    o.push("kind", hub.util.j_str(f.kind))
+    o.push("schema", hub.util.j_opt_val(f.schema))
+    o.push("strict", hub.util.j_bool(f.strict))
+    o.finish()
+}
+
+/// Serializes a [[Generation]] configuration to JSON.
+pub fn Generation.to_json_value(g: Generation) -> std.json.Value {
+    let o = std.json.object()
+    o.push("max_tokens", hub.util.j_opt_i64(g.max_tokens))
+    o.push("temperature", hub.util.j_opt_f64(g.temperature))
+    o.push("top_p", hub.util.j_opt_f64(g.top_p))
+    o.push("seed", hub.util.j_opt_i64(g.seed))
+    o.push("effort", hub.util.j_opt_str(g.effort))
+    o.push("thinking", match g.thinking { .Some(b) => hub.util.j_bool(b), .None => hub.util.j_null() })
+    o.push("advanced", g.advanced)
+    o.finish()
+}
+
+/// Serializes a [[RowResult]] to JSON.
+pub fn RowResult.to_json_value(r: RowResult) -> std.json.Value {
+    let o = std.json.object()
+    o.push("dataset_id", hub.util.j_str(r.dataset_id))
+    o.push("ordinal", hub.util.j_int(r.ordinal))
+    o.push("source_index", hub.util.j_int(r.source_index))
+    o.push("status", hub.util.j_str(r.status))
+    o.push("raw_response", hub.util.j_opt_val(r.raw_response))
+    o.push("content", hub.util.j_opt_str(r.content))
+    o.push("tool_calls", hub.util.j_opt_val(r.tool_calls))
+    o.push("parsed", hub.util.j_opt_val(r.parsed))
+    o.push("validation_errors", hub.util.j_str_list(r.validation_errors))
+    o.push("finish_reason", hub.util.j_opt_str(r.finish_reason))
+    o.push("usage", hub.util.j_opt_val(r.usage))
+    o.push("latency_ms", hub.util.j_opt_f64(r.latency_ms))
+    o.push("attempts", hub.util.j_int(r.attempts))
+    o.push("error", hub.util.j_opt_str(r.error))
+    o.finish()
+}
+
+priv fn is_protected_field(name: str) -> bool {
+    name == "model"
+        || name == "messages"
+        || name == "tools"
+        || name == "response_format"
+        || name == "stream"
+        || name == "n"
+        || name == "max_tokens"
+        || name == "max_completion_tokens"
+        || name == "temperature"
+        || name == "top_p"
+        || name == "seed"
+}
+
+/// Validates and parses a JSON connection profile payload into a [[ConnectionProfile]].
+pub fn parse_profile(v: std.json.Value) -> ConnectionProfile fails { hub.util.HubError } {
+    let allowed: [str; 10] = [
+        "id", "name", "base_url", "model", "api_key_env",
+        "reasoning_mode", "effort_levels", "effort_path", "thinking_path", "max_tokens_field",
+    ]
+    hub.util.obj_forbid_unknown(v, allowed)?
+    let id = hub.util.obj_opt_str(v, "id")? ?? ""
+    let name = hub.util.obj_req_str(v, "name")?
+    if name.len() == 0 { fail hub.util.err_unprocessable("connection name must not be empty") }
+    let base_url = hub.util.obj_req_str(v, "base_url")?
+    hub.util.validate_http_url(base_url)?
+    let model = hub.util.obj_req_str(v, "model")?
+    if model.len() == 0 { fail hub.util.err_unprocessable("model must not be empty") }
+    let api_key_env = hub.util.obj_opt_str(v, "api_key_env")?
+    if api_key_env is .Some(env_name) {
+        if !hub.util.validate_env_name(env_name) {
+            fail hub.util.err_unprocessable("API key environment reference must be an environment variable name")
+        }
+    }
+    let reasoning_mode = hub.util.obj_opt_str(v, "reasoning_mode")? ?? "effort"
+    if reasoning_mode != "effort" && reasoning_mode != "thinking" {
+        fail hub.util.err_unprocessable("reasoning_mode must be 'effort' or 'thinking'")
+    }
+    let effort_levels: Vec<str> = if hub.util.obj_has(v, "effort_levels") {
+        hub.util.obj_str_vec(v, "effort_levels")?
+    } else {
+        ["low", "medium", "high"]
+    }
+    if reasoning_mode == "effort" {
+        if effort_levels.len() == 0 {
+            fail hub.util.err_unprocessable("effort levels must be non-empty and unique")
+        }
+        let seen: Set<str> = Set.new()
+        for lv in effort_levels {
+            if lv.trim().len() == 0 || !seen.insert(lv.clone()) {
+                fail hub.util.err_unprocessable("effort levels must be non-empty and unique")
+            }
+        }
+    }
+    let effort_path = hub.util.obj_opt_str(v, "effort_path")? ?? "reasoning_effort"
+    let thinking_path = hub.util.obj_opt_str(v, "thinking_path")? ?? "thinking.enabled"
+    let max_tokens_field = hub.util.obj_opt_str(v, "max_tokens_field")? ?? "max_completion_tokens"
+    if max_tokens_field != "max_completion_tokens" && max_tokens_field != "max_tokens" {
+        fail hub.util.err_unprocessable("max_tokens_field must be 'max_completion_tokens' or 'max_tokens'")
+    }
+    let active_path = if reasoning_mode == "effort" { effort_path } else { thinking_path }
+    let parts = active_path.split(".")
+    if parts.len() == 0 || is_protected_field(parts[0]) {
+        fail hub.util.err_unprocessable("reasoning path is invalid or conflicts with a protected field")
+    }
+    for part in parts {
+        if part.len() == 0 {
+            fail hub.util.err_unprocessable("reasoning path is invalid or conflicts with a protected field")
+        }
+    }
+    ConnectionProfile {
+        id,
+        name,
+        base_url,
+        model,
+        api_key_env,
+        reasoning_mode,
+        effort_levels,
+        effort_path,
+        thinking_path,
+        max_tokens_field,
+    }
+}
+
+/// Validates and parses a JSON output format specification into an [[OutputFormat]].
+pub fn parse_output_format(v: std.json.Value) -> OutputFormat fails { hub.util.HubError } {
+    if !v.is_object() { fail hub.util.err_unprocessable("output format must be an object") }
+    let allowed: [str; 3] = ["kind", "schema", "strict"]
+    hub.util.obj_forbid_unknown(v, allowed)?
+    let kind = hub.util.obj_opt_str(v, "kind")? ?? "text"
+    if kind != "text" && kind != "json_object" && kind != "json_schema" {
+        fail hub.util.err_unprocessable("output format kind must be text, json_object, or json_schema")
+    }
+    let schema: Option<std.json.Value> = match hub.util.obj_get(v, "schema") {
+        .None => .None,
+        .Some(sv) => if sv.is_null() { .None } else if sv.is_object() { .Some(sv) } else { fail hub.util.err_unprocessable("schema must be a JSON object") },
+    }
+    let strict: bool = match hub.util.obj_get(v, "strict") {
+        .None => true,
+        .Some(bv) => {
+            let .Some(b) = bv.as_bool() else { fail hub.util.err_unprocessable("strict must be a boolean") }
+            b
+        },
+    }
+    if kind == "json_schema" {
+        let .Some(s) = schema.clone() else {
+            fail hub.util.err_unprocessable("JSON Schema output requires an object-root schema")
+        }
+        let .Some(t) = hub.util.obj_str(s, "type") else {
+            fail hub.util.err_unprocessable("JSON Schema output requires an object-root schema")
+        }
+        if t != "object" {
+            fail hub.util.err_unprocessable("JSON Schema output requires an object-root schema")
+        }
+    }
+    OutputFormat { kind, schema, strict }
+}
+
+/// Validates an [[OutputFormat]] including any embedded JSON Schema rules.
+pub fn validate_output_format(output: OutputFormat) fails { hub.util.HubError } {
+    if output.kind != "json_schema" { return }
+    let .Some(schema) = output.schema else {
+        fail hub.util.err_unprocessable("JSON Schema output requires an object-root schema")
+    }
+    hub.jsonschema.check_schema(schema, output.strict)?
+}
+
+/// Validates and parses a JSON generation parameters object into a [[Generation]].
+pub fn parse_generation(v: std.json.Value) -> Generation fails { hub.util.HubError } {
+    if !v.is_object() { fail hub.util.err_unprocessable("generation must be an object") }
+    let allowed: [str; 7] = ["max_tokens", "temperature", "top_p", "seed", "effort", "thinking", "advanced"]
+    hub.util.obj_forbid_unknown(v, allowed)?
+    let max_tokens: Option<i64> = match hub.util.obj_get(v, "max_tokens") {
+        .None => .None,
+        .Some(mv) => {
+            if mv.is_null() { .None }
+            else if mv.as_i64() is .Some(n) && n >= 1 { .Some(n) }
+            else { fail hub.util.err_unprocessable("max_tokens must be >= 1") }
+        },
+    }
+    let temperature: Option<f64> = match hub.util.obj_get(v, "temperature") {
+        .None => .None,
+        .Some(tv) => {
+            if tv.is_null() { .None }
+            else if tv.as_f64() is .Some(f) && std.f64.is_finite(f) { .Some(f) }
+            else { fail hub.util.err_unprocessable("temperature must be a finite number") }
+        },
+    }
+    let top_p: Option<f64> = match hub.util.obj_get(v, "top_p") {
+        .None => .None,
+        .Some(tv) => {
+            if tv.is_null() { .None }
+            else if tv.as_f64() is .Some(f) && std.f64.is_finite(f) { .Some(f) }
+            else { fail hub.util.err_unprocessable("top_p must be a finite number") }
+        },
+    }
+    let seed: Option<i64> = match hub.util.obj_get(v, "seed") {
+        .None => .None,
+        .Some(sv) => {
+            if sv.is_null() { .None }
+            else if sv.as_i64() is .Some(n) { .Some(n) }
+            else { fail hub.util.err_unprocessable("seed must be an integer") }
+        },
+    }
+    let effort = hub.util.obj_opt_str(v, "effort")?
+    let thinking: Option<bool> = match hub.util.obj_get(v, "thinking") {
+        .None => .None,
+        .Some(tv) => {
+            if tv.is_null() { .None }
+            else if tv.as_bool() is .Some(b) { .Some(b) }
+            else { fail hub.util.err_unprocessable("thinking must be a boolean") }
+        },
+    }
+    let advanced: std.json.Value = match hub.util.obj_get(v, "advanced") {
+        .None => hub.util.j_empty_obj(),
+        .Some(av) => {
+            if av.is_null() { hub.util.j_empty_obj() }
+            else if av.is_object() {
+                hub.util.validate_json_depth(av, 0)?
+                av
+            } else {
+                fail hub.util.err_unprocessable("advanced must be a JSON object")
+            }
+        },
+    }
+    Generation { max_tokens, temperature, top_p, seed, effort, thinking, advanced }
+}
+
+// ============================================================================
+// Request Compiler
+// ============================================================================
+

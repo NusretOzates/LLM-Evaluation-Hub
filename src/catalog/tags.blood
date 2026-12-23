@@ -1,0 +1,372 @@
+/// Hierarchical tag forest storage, tree rendering, impact calculation, and deletion
+/// (with optional child promotion).
+namespace hub.catalog
+
+/// Row stored in the `tags` table.
+@derive(sql.Row)
+pub struct TagRow {
+    pub id: str
+    pub name: str
+    pub parent_id: Option<str>
+    pub path: str
+}
+
+/// Tag projection returned by [[list_tags]] with resolved parent path.
+@derive(sql.Row)
+pub struct TagListRow {
+    pub name: str
+    pub path: str
+    pub parent: Option<str>
+}
+
+/// Single-column SQL row holding a tag path.
+@derive(sql.Row)
+pub struct PathOnlyRow {
+    pub path: str
+}
+
+/// Two-column SQL row holding a tag identifier and full path.
+@derive(sql.Row)
+pub struct IdPathRow {
+    pub id: str
+    pub path: str
+}
+
+/// Returns all catalog tags ordered lexicographically by full slash-delimited path.
+pub fn list_tags() -> Vec<TagListRow> needs { sql.Db } fails { hub.util.HubError } {
+    try {
+        sql.query_as<TagListRow>(
+            "SELECT child.name AS name, child.path AS path, parent.path AS parent FROM tags AS child LEFT JOIN tags AS parent ON parent.id = child.parent_id ORDER BY child.path",
+            [],
+        )?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+}
+
+/// Renders flat tag rows into the nested `{name: {name, path, children}}` forest JSON shape.
+pub fn tag_tree_json(tags: Vec<TagListRow>) -> std.json.Value {
+    // Map parent path -> Vec<TagListRow>
+    let children_map: Map<str, Vec<TagListRow>> = Map.new()
+    let roots: Vec<TagListRow> = []
+    for t in tags {
+        match t.parent {
+            .None => roots.push(t.clone()),
+            .Some(p) => {
+                let list = children_map.lookup(p) ?? []
+                list.push(t.clone())
+                children_map.insert(p.clone(), move list)
+            },
+        }
+    }
+    build_tree_level(roots, children_map)
+}
+
+priv fn build_tree_level(nodes: Vec<TagListRow>, children_map: Map<str, Vec<TagListRow>>) -> std.json.Value {
+    let sorted = nodes.clone()
+    sorted.sort_by { a, b => a.name.cmp(b.name) }
+    let o = std.json.object()
+    for node in sorted {
+        let kids = children_map.lookup(node.path) ?? []
+        let child_obj = build_tree_level(kids, children_map)
+        let n_obj = std.json.object()
+        n_obj.push("path", hub.util.j_str(node.path))
+        n_obj.push("children", child_obj)
+        o.push(node.name, n_obj.finish())
+    }
+    o.finish()
+}
+
+/// Creates all tag paths declared in a nested tag forest payload; returns `(forest_json, any_created)`.
+pub fn create_tags_forest(body: std.json.Value) -> (std.json.Value, bool) needs { sql.Db, std.sys.Random } fails { hub.util.HubError } {
+    if !body.is_object() {
+        fail hub.util.err_unprocessable("tag forest must be a JSON object")
+    }
+    let normalized = normalize_forest(body)?
+    if hub.util.obj_entries(normalized).len() == 0 {
+        fail hub.util.err_unprocessable("tag forest must not be empty")
+    }
+    let paths: Vec<Vec<str>> = []
+    collect_leaf_paths(normalized, [], mut paths)?
+    let created = ensure_paths(paths)?
+    let rendered = render_branch_tree(normalized, .None)
+    (rendered, created)
+}
+
+priv fn normalize_forest(node: std.json.Value) -> std.json.Value fails { hub.util.HubError } {
+    if !node.is_object() {
+        fail hub.util.err_unprocessable("tag branch children must be an object")
+    }
+    let seen: Set<str> = Set.new()
+    let o = std.json.object()
+    for pair in hub.util.obj_entries(node) {
+        let name = pair.0.trim()
+        if name.len() == 0 || name.contains("/") {
+            fail hub.util.err_unprocessable("tag name must not be empty or contain '/'")
+        }
+        if !seen.insert(name.clone()) {
+            fail hub.util.err_unprocessable("duplicate tag name: $name")
+        }
+        let branch = pair.1
+        if !branch.is_object() {
+            fail hub.util.err_unprocessable("tag branch must be an object")
+        }
+        let allowed: [str; 2] = ["path", "children"]
+        hub.util.obj_forbid_unknown(branch, allowed)?
+        let path_opt = hub.util.obj_opt_str(branch, "path")?
+        let children_v: std.json.Value = match hub.util.obj_get(branch, "children") {
+            .None => hub.util.j_empty_obj(),
+            .Some(cv) => {
+                if cv.is_null() { hub.util.j_empty_obj() } else { normalize_forest(cv)? }
+            },
+        }
+        let bo = std.json.object()
+        if path_opt is .Some(ps) { bo.push("path", hub.util.j_str(ps)) }
+        bo.push("children", children_v)
+        o.push(name, bo.finish())
+    }
+    o.finish()
+}
+
+priv fn collect_leaf_paths(forest: std.json.Value, prefix: Vec<str>, mut out: Vec<Vec<str>>) fails { hub.util.HubError } {
+    let entries = hub.util.obj_entries(forest)
+    entries.sort_by { a, b => a.0.cmp(b.0) }
+    for pair in entries {
+        let segs = prefix.clone()
+        segs.push(pair.0.clone())
+        let expected = std.text.join(segs, "/")
+        if hub.util.obj_opt_str(pair.1, "path")? is .Some(given) {
+            if given != expected {
+                fail hub.util.err_unprocessable("tag path does not match its place in the tree")
+            }
+        }
+        let kids = hub.util.obj_get(pair.1, "children") ?? hub.util.j_empty_obj()
+        if hub.util.obj_entries(kids).len() > 0 {
+            collect_leaf_paths(kids, segs, mut out)?
+        } else {
+            out.push(segs)
+        }
+    }
+}
+
+priv fn render_branch_tree(forest: std.json.Value, parent: Option<str>) -> std.json.Value {
+    let entries = hub.util.obj_entries(forest)
+    entries.sort_by { a, b => a.0.cmp(b.0) }
+    let o = std.json.object()
+    for pair in entries {
+        let path = match parent {
+            .None => pair.0.clone(),
+            .Some(p) => "$p/${pair.0}",
+        }
+        let kids = hub.util.obj_get(pair.1, "children") ?? hub.util.j_empty_obj()
+        let bo = std.json.object()
+        bo.push("path", hub.util.j_str(path))
+        bo.push("children", render_branch_tree(kids, .Some(path.clone())))
+        o.push(pair.0, bo.finish())
+    }
+    o.finish()
+}
+
+/// Idempotently creates each slash-segment tag path in `paths`, returning `true` if any tag was inserted.
+pub fn ensure_paths(paths: Vec<Vec<str>>) -> bool needs { sql.Db, std.sys.Random } fails { hub.util.HubError } {
+    if paths.len() == 0 {
+        fail hub.util.err_unprocessable("tag path must not be empty")
+    }
+    let created_any: bool = false
+    for segs in paths {
+        if segs.len() == 0 {
+            fail hub.util.err_unprocessable("tag path must not be empty")
+        }
+        let parent_id: Option<str> = .None
+        let cur_path: str = ""
+        for i in 0..segs.len() {
+            let name = segs[i].clone()
+            if name.len() == 0 || name.contains("/") {
+                fail hub.util.err_unprocessable("tag name must not be empty or contain '/'")
+            }
+            cur_path = if i == 0 { name.clone() } else { "$cur_path/$name" }
+            let existing: Option<TagRow> = try {
+                sql.query_opt<TagRow>("SELECT id, name, parent_id, path FROM tags WHERE path = ?", [sql.text(cur_path)])?
+            } catch {
+                e => fail hub.util.err_sql(e),
+            }
+            match existing {
+                .Some(row) => {
+                    parent_id = .Some(row.id)
+                },
+                .None => {
+                    let new_id = hub.util.uuid_v4()
+                    let pval: sql.Val = match parent_id {
+                        .Some(pid) => sql.text(pid),
+                        .None => sql.null(),
+                    }
+                    try {
+                        let _ = sql.exec(
+                            "INSERT INTO tags (id, name, parent_id, path) VALUES (?, ?, ?, ?)",
+                            [sql.text(new_id), sql.text(name), pval, sql.text(cur_path)],
+                        )?
+                    } catch {
+                        e => fail hub.util.err_sql(e),
+                    }
+                    parent_id = .Some(new_id)
+                    created_any = true
+                },
+            }
+        }
+    }
+    created_any
+}
+
+/// Fetches a tag by exact slash-delimited `path` or fails with `404`.
+pub fn require_tag(path: str) -> TagRow needs { sql.Db } fails { hub.util.HubError } {
+    let row_opt: Option<TagRow> = try {
+        sql.query_opt<TagRow>("SELECT id, name, parent_id, path FROM tags WHERE path = ?", [sql.text(path)])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    match row_opt {
+        .Some(r) => r,
+        .None => fail hub.util.err_not_found("unknown tag: $path"),
+    }
+}
+
+/// Returns tag IDs for `path` and all of its nested descendants.
+pub fn descendant_ids(path: str) -> Vec<str> needs { sql.Db } fails { hub.util.HubError } {
+    let all_rows: Vec<TagRow> = try {
+        sql.query_as<TagRow>("SELECT id, name, parent_id, path FROM tags", [])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let root_id: Option<str> = .None
+    let children: Map<str, Vec<str>> = Map.new()
+    for r in all_rows {
+        if r.path == path {
+            root_id = .Some(r.id.clone())
+        }
+        if r.parent_id is .Some(pid) {
+            let list = children.lookup(pid) ?? []
+            list.push(r.id.clone())
+            children.insert(pid.clone(), move list)
+        }
+    }
+    let .Some(rid) = root_id else {
+        fail hub.util.err_not_found("unknown tag: $path")
+    }
+    let found: Vec<str> = []
+    let stack: Vec<str> = [rid]
+    while stack.len() > 0 {
+        let cur = try { stack.pop()? } catch { NotFound {} => break }
+        found.push(cur.clone())
+        if children.lookup(cur) is .Some(kids) {
+            for k in kids { stack.push(k.clone()) }
+        }
+    }
+    found
+}
+
+/// Computes `(affected_paths, distinct_dataset_count)` impacted by deleting tag `path`.
+pub fn tag_impact(path: str) -> (Vec<str>, i64) needs { sql.Db } fails { hub.util.HubError } {
+    let ids = descendant_ids(path)?
+    let marks = hub.util.sql_in_placeholders(ids.len())
+    let params: Vec<sql.Val> = []
+    for id in ids { params.push(sql.text(id)) }
+    let path_rows: Vec<PathOnlyRow> = try {
+        sql.query_as<PathOnlyRow>("SELECT path FROM tags WHERE id IN ($marks) ORDER BY path", params.view_of())?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let paths: Vec<str> = []
+    for pr in path_rows { paths.push(pr.path.clone()) }
+    let count: i64 = try {
+        sql.scalar<i64>("SELECT COUNT(DISTINCT dataset_id) FROM dataset_tags WHERE tag_id IN ($marks)", params.view_of())?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    (paths, count)
+}
+
+/// Deletes tag `path`. When `promote_children` is `true`, child subtrees are reparented
+/// to `path`'s parent (merging collisions); otherwise the entire subtree is deleted.
+pub fn delete_tag(path: str, promote_children: bool) needs { sql.Db, std.sys.Random } fails { hub.util.HubError } {
+    let row = require_tag(path)?
+    let ids = descendant_ids(path)?
+    let id_set: Set<str> = Set.new()
+    for id in ids { let _ = id_set.insert(id.clone()) }
+
+    if promote_children {
+        let prefix = "${hub.util.escape_sql_like(path)}/%"
+        let descendants: Vec<IdPathRow> = try {
+            sql.query_as<IdPathRow>(
+                "SELECT id, path FROM tags WHERE path LIKE ? ESCAPE '\\' ORDER BY length(path)",
+                [sql.text(prefix)],
+            )?
+        } catch {
+            e => fail hub.util.err_sql(e),
+        }
+        let parent_prefix: str = rpartition_parent(path)
+        let replacements: Vec<(str, str)> = []
+        for item in descendants {
+            let tail: view str = item.path[(path.len() + 1)..]
+            let dest = if parent_prefix.len() > 0 { "$parent_prefix/$tail" } else { tail.to_owned() }
+            replacements.push((item.id.clone(), dest))
+        }
+        // Check conflicts before mutating
+        for rep in replacements {
+            let existing: Option<IdPathRow> = try {
+                sql.query_opt<IdPathRow>("SELECT id, path FROM tags WHERE path = ?", [sql.text(rep.1)])?
+            } catch {
+                e => fail hub.util.err_sql(e),
+            }
+            if existing is .Some(ex) && !id_set.contains(ex.id) {
+                fail hub.util.err_conflict("duplicate tag: ${rep.1}")
+            }
+        }
+        let parent_val: sql.Val = match row.parent_id {
+            .Some(pid) => sql.text(pid),
+            .None => sql.null(),
+        }
+        try {
+            let _ = sql.exec("DELETE FROM dataset_tags WHERE tag_id = ?", [sql.text(row.id)])?
+            let _ = sql.exec("UPDATE tags SET parent_id = ? WHERE parent_id = ?", [parent_val, sql.text(row.id)])?
+            let _ = sql.exec("DELETE FROM tags WHERE id = ?", [sql.text(row.id)])?
+            for rep in replacements {
+                let tmp = "/__moving__/${hub.util.uuid_v4()}"
+                let _ = sql.exec("UPDATE tags SET path = ? WHERE id = ?", [sql.text(tmp), sql.text(rep.0)])?
+            }
+            for rep in replacements {
+                let _ = sql.exec("UPDATE tags SET path = ? WHERE id = ?", [sql.text(rep.1), sql.text(rep.0)])?
+            }
+        } catch {
+            e => fail hub.util.err_sql(e),
+        }
+    } else {
+        let marks = hub.util.sql_in_placeholders(ids.len())
+        let params: Vec<sql.Val> = []
+        for id in ids { params.push(sql.text(id)) }
+        try {
+            let _ = sql.exec("DELETE FROM dataset_tags WHERE tag_id IN ($marks)", params.view_of())?
+            let rev = ids.clone()
+            rev.reverse()
+            for tid in rev {
+                let _ = sql.exec("DELETE FROM tags WHERE id = ?", [sql.text(tid)])?
+            }
+        } catch {
+            e => fail hub.util.err_sql(e),
+        }
+    }
+}
+
+priv fn rpartition_parent(path: str) -> str {
+    let last_slash: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { last_slash = .Some(i) }
+    }
+    match last_slash {
+        .Some(pos) => {
+            let p: view str = path[..pos]
+            p.to_owned()
+        },
+        .None => "",
+    }
+}
+

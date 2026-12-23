@@ -1,3 +1,5 @@
+/// Native server entrypoint (`hub.main`), CLI/environment configuration, seed/health modes,
+/// and structured concurrency wiring for the HTTP server, SQLite actor, and background workers.
 namespace hub
 
 priv struct CliConfig {
@@ -8,152 +10,6 @@ priv struct CliConfig {
     e2e_seed: bool
     write_seed_dir: Option<str>
     health_url: Option<str>
-}
-
-priv enum DbOp {
-    Run { tx: sql.TxScope, kind: sql.BatchKind, sql_text: str, params: Vec<sql.Val>, stmt_id: u64 }
-    RunBatch { tx: sql.TxScope, ops: Vec<sql.BatchOp> }
-    ExecScript { sql_text: str }
-    Begin { mode: sql.TxMode }
-    Commit { tx_id: u64 }
-    Rollback { tx_id: u64 }
-}
-
-priv enum DbReply {
-    One(Result<sql.BatchOut, sql.Error>)
-    Batch(Result<Vec<sql.BatchOut>, sql.Error>)
-    Unit(Result<(), sql.Error>)
-    TxId(Result<u64, sql.Error>)
-}
-
-priv linear struct DbReq {
-    op: DbOp
-    reply: std.sync.Sink<DbReply>
-}
-
-priv fn db_rpc(sink: std.sync.Sink<DbReq>, move op: DbOp) -> DbReply fails { sql.Error } {
-    let rch = std.sync.Channel.new<DbReply>(1u64)
-    defer std.sync.Channel.release<DbReply>(move rch)
-    let rsink = rch.sink()
-    let req = DbReq { op, reply: rsink }
-    match sink.send(move req) {
-        .Ok(_) => (),
-        .Err(.Closed { item }) => {
-            let DbReq { reply, .. } = move item
-            std.sync.Sink.release<DbReply>(move reply)
-            fail sql.Error.Connection
-        },
-        .Err(.Full { item }) => {
-            let DbReq { reply, .. } = move item
-            std.sync.Sink.release<DbReply>(move reply)
-            fail sql.Error.Busy
-        },
-    }
-    try {
-        rch.recv()?
-    } catch {
-        std.sync.ChannelClosed {} => fail sql.Error.Connection,
-    }
-}
-
-priv layer DbClient(sink: std.sync.Sink<DbReq>): sql.Db {
-    fn dialect() -> sql.Dialect { .Sqlite }
-
-    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
-        let pvec: Vec<sql.Val> = []
-        for p in params { pvec.push(p.clone()) }
-        let reply = db_rpc(sink, DbOp.Run { tx, kind, sql_text: s.clone(), params: pvec, stmt_id })?
-        match reply {
-            .One(.Ok(out)) => out,
-            .One(.Err(e)) => fail e,
-            _ => fail sql.Error.Internal,
-        }
-    }
-
-    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
-        let ovec: Vec<sql.BatchOp> = []
-        for op in ops { ovec.push(op.clone()) }
-        let reply = db_rpc(sink, DbOp.RunBatch { tx, ops: ovec })?
-        match reply {
-            .Batch(.Ok(out)) => out,
-            .Batch(.Err(e)) => fail e,
-            _ => fail sql.Error.Internal,
-        }
-    }
-
-    fn exec_script(s: str) fails { sql.Error } {
-        let reply = db_rpc(sink, DbOp.ExecScript { sql_text: s.clone() })?
-        match reply {
-            .Unit(.Ok(_)) => (),
-            .Unit(.Err(e)) => fail e,
-            _ => fail sql.Error.Internal,
-        }
-    }
-
-    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
-        let reply = db_rpc(sink, DbOp.Begin { mode })?
-        match reply {
-            .TxId(.Ok(id)) => id,
-            .TxId(.Err(e)) => fail e,
-            _ => fail sql.Error.Internal,
-        }
-    }
-
-    fn commit(tx_id: u64) fails { sql.Error } {
-        let reply = db_rpc(sink, DbOp.Commit { tx_id })?
-        match reply {
-            .Unit(.Ok(_)) => (),
-            .Unit(.Err(e)) => fail e,
-            _ => fail sql.Error.Internal,
-        }
-    }
-
-    fn rollback(tx_id: u64) fails { sql.Error } {
-        let reply = db_rpc(sink, DbOp.Rollback { tx_id })?
-        match reply {
-            .Unit(.Ok(_)) => (),
-            .Unit(.Err(e)) => fail e,
-            _ => fail sql.Error.Internal,
-        }
-    }
-}
-
-priv fn run_db_actor(
-    db_path: str,
-    ch: std.sync.Channel<DbReq>,
-) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
-    let opened = try {
-        provide { sql.sqlite.Open(db_path, busy_ms: 10_000u64) } {
-            while true {
-                let next = try ch.recv()
-                let .Ok(req) = next else { break }
-                let DbReq { op, reply: rsink } = move req
-                let ans: DbReply = match op {
-                    .Run { tx, kind, sql_text, params, stmt_id } =>
-                        DbReply.One(try sql.Db.run(tx, kind, sql_text, params.view_of(), stmt_id)),
-                    .RunBatch { tx, ops } =>
-                        DbReply.Batch(try sql.Db.run_batch(tx, ops.view_of())),
-                    .ExecScript { sql_text } =>
-                        DbReply.Unit(try sql.Db.exec_script(sql_text)),
-                    .Begin { mode } =>
-                        DbReply.TxId(try sql.Db.begin(mode)),
-                    .Commit { tx_id } =>
-                        DbReply.Unit(try sql.Db.commit(tx_id)),
-                    .Rollback { tx_id } =>
-                        DbReply.Unit(try sql.Db.rollback(tx_id)),
-                }
-                let _ = rsink.send(move ans)
-                std.sync.Sink.release<DbReply>(move rsink)
-            }
-        }
-    }
-    match opened {
-        .Ok(_) => (),
-        .Err(e) => {
-            std.sys.Stdio.eprintln("db actor open error: ${std.text.show(e)}")
-            std.sync.Channel.close<DbReq>(ch)
-        },
-    }
 }
 
 priv fn collect_args() -> Vec<str> needs { std.sys.Env } {
@@ -288,48 +144,16 @@ priv fn parse_cors_config() -> http.CorsConfig needs { std.sys.Env } fails { hub
     }
 }
 
-priv fn mkdir_p(dir: str) needs { std.sys.Fs } fails { hub.util.HubError } {
-    let trimmed = std.text.trim(dir)
-    if trimmed.len() == 0 || trimmed == "." || trimmed == "/" { return () }
-    let is_abs = std.text.starts_with(trimmed, "/")
-    let parts = std.text.split(trimmed, "/")
-    let cur: str = if is_abs { "/" } else { "" }
-    for part in parts {
-        if part.len() == 0 { continue }
-        cur = if cur.len() == 0 {
-            part.clone()
-        } else if cur == "/" {
-            "/$part"
-        } else {
-            "$cur/$part"
-        }
-        let exists = std.sys.Fs.exists(cur) ?? false
-        if !exists {
-            try {
-                std.sys.Fs.create_dir(cur)?
-            } catch {
-                e => {
-                    let exists_now = std.sys.Fs.exists(cur) ?? false
-                    if !exists_now {
-                        fail hub.util.err_internal("failed to create directory $cur: ${std.text.show(e)}")
-                    }
-                },
+priv fn remove_sqlite_files(db_path: str, suffixes: [str]) needs { std.sys.Fs, std.sys.Stdio } {
+    for suffix in suffixes {
+        let p = "$db_path$suffix"
+        if std.sys.Fs.exists(p) ?? false {
+            match (try std.sys.Fs.remove(p)) {
+                .Ok(_) => (),
+                .Err(e) => std.sys.Stdio.eprintln("warning: could not remove $p: ${std.text.show(e)}"),
             }
         }
     }
-}
-
-priv fn remove_sqlite_files(db_path: str) needs { std.sys.Fs } {
-    for suffix in ["", "-wal", "-shm"] {
-        let p = "$db_path$suffix"
-        if std.sys.Fs.exists(p) ?? false {
-            let _ = try std.sys.Fs.remove(p)
-        }
-    }
-}
-
-priv fn join_path(dir: str, name: str) -> str {
-    if std.text.ends_with(dir, "/") { "$dir$name" } else { "$dir/$name" }
 }
 
 priv fn run_health_check(url: str) -> u8 needs { http.Client, std.sys.Stdio } {
@@ -367,13 +191,13 @@ priv fn init_or_recover_db(e2e_seed: bool) needs { sql.Db, sql.sqlite.Sqlite, st
 }
 
 priv fn run_write_seed(seed_dir: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
-    let mk = try mkdir_p(seed_dir)
-    if mk is .Err(e) {
-        std.sys.Stdio.eprintln("write-seed failed: ${e.detail}")
+    if (try std.sys.Fs.make_dir_all(seed_dir)) is .Err(e) {
+        std.sys.Stdio.eprintln("write-seed failed creating $seed_dir: ${std.text.show(e)}")
         return 1u8
     }
-    let db_path = join_path(seed_dir, "catalog.sqlite")
-    remove_sqlite_files(db_path)
+    let db_path = std.path.join(seed_dir, "catalog.sqlite")
+    let all_suffixes: [str; 3] = ["", "-wal", "-shm"]
+    remove_sqlite_files(db_path, all_suffixes)
     let open_res = try {
         provide { sql.sqlite.Open(db_path, busy_ms: 10_000u64) } {
             try seed_starter_db()
@@ -389,12 +213,8 @@ priv fn run_write_seed(seed_dir: str) -> u8 needs { std.sys.Fs, std.sys.Clock, s
             1u8
         },
         .Ok(.Ok(_)) => {
-            for suffix in ["-wal", "-shm"] {
-                let p = "$db_path$suffix"
-                if std.sys.Fs.exists(p) ?? false {
-                    let _ = try std.sys.Fs.remove(p)
-                }
-            }
+            let wal_suffixes: [str; 2] = ["-wal", "-shm"]
+            remove_sqlite_files(db_path, wal_suffixes)
             std.sys.Stdio.eprintln("wrote starter catalog seed to $db_path")
             0u8
         },
@@ -477,11 +297,16 @@ priv fn evaluation_worker_loop(
     }
 }
 
-priv fn prepare_catalog(cfg: CliConfig) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hub.util.HubError } {
-    mkdir_p(cfg.catalog_dir)?
-    let db_path = join_path(cfg.catalog_dir, "catalog.sqlite")
+priv fn prepare_catalog(cfg: CliConfig) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { hub.util.HubError } {
+    try {
+        std.sys.Fs.make_dir_all(cfg.catalog_dir)?
+    } catch {
+        std.sys.IoError { .. } => fail hub.util.err_internal("failed to create catalog directory: ${cfg.catalog_dir}"),
+    }
+    let db_path = std.path.join(cfg.catalog_dir, "catalog.sqlite")
     if cfg.e2e_seed {
-        remove_sqlite_files(db_path)
+        let all_suffixes: [str; 3] = ["", "-wal", "-shm"]
+        remove_sqlite_files(db_path, all_suffixes)
     } else if cfg.seed_dir is .Some(sd) {
         let _ = hub.db.ensure_starter_catalog(cfg.catalog_dir, sd)?
     }
@@ -497,6 +322,8 @@ priv fn prepare_catalog(cfg: CliConfig) -> str needs { std.sys.Fs, std.sys.Clock
     }
 }
 
+/// Process entrypoint. Parses CLI/environment configuration, runs `--health` or `--write-seed`
+/// modes if requested, or starts the HTTP server alongside the SQLite actor and 3 workers.
 pub fn main() -> u8 {
     provide {
         std.sys.Host,
@@ -564,28 +391,27 @@ pub fn main() -> u8 {
         let stop_flag = std.sync.Shared.new_atomic<u64>(0u64)
         defer std.sync.Shared.release_atomic(move stop_flag)
 
-        let db_ch = std.sync.Channel.new<DbReq>(64u64)
-        defer std.sync.Channel.close_drain<DbReq>(move db_ch) { move req =>
-            let DbReq { reply, .. } = move req
-            std.sync.Sink.release<DbReply>(move reply)
+        let db_ch = std.sync.Channel.new<hub.db.DbReq>(64u64)
+        defer std.sync.Channel.close_drain<hub.db.DbReq>(move db_ch) { move req =>
+            hub.db.drop_db_req(move req)
         }
         let db_sink = db_ch.sink()
-        defer std.sync.Sink.release<DbReq>(move db_sink)
+        defer std.sync.Sink.release<hub.db.DbReq>(move db_sink)
 
         std.sys.Stdio.eprintln("LLM Evaluation Hub (Blood) listening on http://${cfg.host}:${cfg.port} (catalog: $db_path)")
 
         let exit_code: u8 = 0u8
         scope {
             let t_db = fork {
-                run_db_actor(db_path.clone(), db_ch)
+                hub.db.run_db_actor(db_path.clone(), db_ch)
             }
 
             let t_imp = fork {
                 let stop_imp = stop_flag.share()
                 defer std.sync.Shared.release_atomic(move stop_imp)
                 let sink_imp = db_sink.share()
-                defer std.sync.Sink.release<DbReq>(move sink_imp)
-                provide { DbClient(sink_imp), std.sys.Env.Snapshot } {
+                defer std.sync.Sink.release<hub.db.DbReq>(move sink_imp)
+                provide { hub.db.DbClient(sink_imp), std.sys.Env.Snapshot } {
                     import_worker_loop(cfg.e2e_seed, stop_imp)
                 }
             }
@@ -596,8 +422,8 @@ pub fn main() -> u8 {
                 let adm_inf = admission.share()
                 defer std.sync.Shared.release_atomic(move adm_inf)
                 let sink_inf = db_sink.share()
-                defer std.sync.Sink.release<DbReq>(move sink_inf)
-                provide { DbClient(sink_inf), std.sys.Env.Snapshot } {
+                defer std.sync.Sink.release<hub.db.DbReq>(move sink_inf)
+                provide { hub.db.DbClient(sink_inf), std.sys.Env.Snapshot } {
                     inference_worker_loop(adm_inf, stop_inf)
                 }
             }
@@ -608,13 +434,13 @@ pub fn main() -> u8 {
                 let adm_eval = admission.share()
                 defer std.sync.Shared.release_atomic(move adm_eval)
                 let sink_eval = db_sink.share()
-                defer std.sync.Sink.release<DbReq>(move sink_eval)
-                provide { DbClient(sink_eval), std.sys.Env.Snapshot } {
+                defer std.sync.Sink.release<hub.db.DbReq>(move sink_eval)
+                provide { hub.db.DbClient(sink_eval), std.sys.Env.Snapshot } {
                     evaluation_worker_loop(adm_eval, stop_eval)
                 }
             }
 
-            provide { DbClient(db_sink), std.sys.Env.Snapshot } {
+            provide { hub.db.DbClient(db_sink), std.sys.Env.Snapshot } {
                 let serve_res = try {
                     if cfg.e2e_seed {
                         provide { hub.imports.SyntheticE2eSource, hub.api.HubApp(cache, admission, cors) } {
@@ -638,11 +464,12 @@ pub fn main() -> u8 {
                 let _ = serve_res
             }
 
+            // Shutdown order: signal workers -> join all DB clients -> close DB actor channel -> join DB actor.
             std.sync.Shared.with(stop_flag) { a => a.store(1u64, .Release) }
             std.tasks.Task.join_ok(move t_imp)
             std.tasks.Task.join_ok(move t_inf)
             std.tasks.Task.join_ok(move t_eval)
-            std.sync.Channel.close<DbReq>(db_ch)
+            std.sync.Channel.close<hub.db.DbReq>(db_ch)
             std.tasks.Task.join_ok(move t_db)
         }
 

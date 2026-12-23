@@ -1,3 +1,5 @@
+/// Analytics Studio dashboard overview, per-dataset activity feed, multi-evaluation
+/// grouped comparison matrix, and row-level disagreement browser.
 namespace hub.overview
 
 @derive(sql.Row)
@@ -40,6 +42,7 @@ priv struct CompareRowSql {
     pub error: Option<str>
 }
 
+/// Returns top-level Analytics Studio counts, currently active jobs, and recent evaluations/inference runs.
 pub fn overview_json() -> std.json.Value needs { sql.Db } fails { hub.util.HubError } {
     let counts_o = std.json.object()
     try {
@@ -147,18 +150,17 @@ pub fn overview_json() -> std.json.Value needs { sql.Db } fails { hub.util.HubEr
     out.finish()
 }
 
+/// Returns up to 10 recent inference runs and 10 recent evaluations referencing `dataset_id`.
 pub fn dataset_activity_json(dataset_id: str) -> std.json.Value needs { sql.Db } fails { hub.util.HubError } {
     let _ = hub.catalog.get_by_id(dataset_id)?
     let inf_runs: Vec<std.json.Value> = []
     for r in hub.inference.list_runs_json()? {
         if inf_runs.len() >= 10 { break }
         if hub.util.obj_get(r, "datasets") is .Some(dv) {
-            let matched: bool = false
-            for d in hub.util.list_items(dv) {
-                if hub.util.obj_str(d, "id") is .Some(id) && id == dataset_id {
-                    matched = true
-                    break
-                }
+            let matched = for d in hub.util.list_items(dv) {
+                if hub.util.obj_str(d, "id") is .Some(id) && id == dataset_id { break true }
+            } else {
+                false
             }
             if matched { inf_runs.push(r.clone()) }
         }
@@ -167,12 +169,10 @@ pub fn dataset_activity_json(dataset_id: str) -> std.json.Value needs { sql.Db }
     for e in hub.evaluation.list_evaluations_json()? {
         if evals.len() >= 10 { break }
         if hub.util.obj_get(e, "datasets") is .Some(dv) {
-            let matched: bool = false
-            for d in hub.util.list_items(dv) {
-                if hub.util.obj_str(d, "dataset_id") is .Some(id) && id == dataset_id {
-                    matched = true
-                    break
-                }
+            let matched = for d in hub.util.list_items(dv) {
+                if hub.util.obj_str(d, "dataset_id") is .Some(id) && id == dataset_id { break true }
+            } else {
+                false
             }
             if matched { evals.push(e.clone()) }
         }
@@ -184,6 +184,7 @@ pub fn dataset_activity_json(dataset_id: str) -> std.json.Value needs { sql.Db }
     o.finish()
 }
 
+/// Compares 2 to 10 evaluation runs across shared/all datasets, tags, or segments into a unified group matrix.
 pub fn compare_evaluations_json(body: std.json.Value) -> std.json.Value needs { sql.Db } fails { hub.util.HubError } {
     let raw_ids = hub.util.obj_str_vec(body, "evaluation_ids")?
     if raw_ids.len() < 2 || raw_ids.len() > 10 {
@@ -375,6 +376,7 @@ pub fn compare_evaluations_json(body: std.json.Value) -> std.json.Value needs { 
     resp.finish()
 }
 
+/// Returns paginated row-by-row outcomes for a shared dataset across compared evaluations, with optional disagreement filtering.
 pub fn compare_rows_json(
     evaluation_ids: Vec<str>,
     dataset_id: str,

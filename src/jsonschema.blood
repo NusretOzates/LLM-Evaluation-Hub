@@ -1,5 +1,12 @@
+/// JSON Schema Draft 2020-12 meta-validator (`check_schema`) and instance validator (`validate`).
+///
+/// Forbids remote `$ref` / `$dynamicRef` network fetches (local `#/...` pointers only) and
+/// optionally enforces OpenAI-style strict object rules (`additionalProperties: false` and all
+/// `properties` listed in `required`).
 namespace hub.jsonschema
 
+/// Validates that `schema` is a well-formed Draft 2020-12 JSON Schema (and enforces strict
+/// object constraints recursively when `strict` is `true`).
 pub fn check_schema(schema: std.json.Value, strict: bool) fails { hub.util.HubError } {
     if !schema.is_object() {
         fail hub.util.err_unprocessable("JSON Schema must be a JSON object")
@@ -167,6 +174,7 @@ priv fn same_string_set(a: Vec<str>, b: Vec<str>) -> bool {
     true
 }
 
+/// Validates `instance` against Draft 2020-12 `schema`, returning a list of human-readable error strings (empty if valid).
 pub fn validate(schema: std.json.Value, instance: std.json.Value) -> Vec<str> {
     let errors: Vec<str> = []
     validate_node(schema, schema, instance, "$", 0, mut errors)
@@ -242,12 +250,10 @@ priv fn validate_node(
                 errors.push("$path: expected type $ts")
             }
         } else if tv.is_array() {
-            let matched: bool = false
-            for item in hub.util.list_items(tv) {
-                if item.as_str() is .Some(ts) && matches_type(instance, ts) {
-                    matched = true
-                    break
-                }
+            let matched = for item in hub.util.list_items(tv) {
+                if item.as_str() is .Some(ts) && matches_type(instance, ts) { break true }
+            } else {
+                false
             }
             if !matched {
                 errors.push("$path: value does not match any allowed type")
@@ -264,12 +270,10 @@ priv fn validate_node(
 
     // enum
     if schema.get_view("enum") is .Some(ev) && ev.is_array() {
-        let ok: bool = false
-        for item in hub.util.list_items(ev) {
-            if hub.util.json_equal(instance, item) {
-                ok = true
-                break
-            }
+        let ok = for item in hub.util.list_items(ev) {
+            if hub.util.json_equal(instance, item) { break true }
+        } else {
+            false
         }
         if !ok {
             errors.push("$path: value is not in enum")
@@ -389,14 +393,12 @@ priv fn validate_node(
         }
     }
     if schema.get_view("anyOf") is .Some(av) && av.is_array() {
-        let matched: bool = false
-        for sub in hub.util.list_items(av) {
+        let matched = for sub in hub.util.list_items(av) {
             let sub_errs: Vec<str> = []
             validate_node(root, sub, instance, path, depth + 1, mut sub_errs)
-            if sub_errs.len() == 0 {
-                matched = true
-                break
-            }
+            if sub_errs.len() == 0 { break true }
+        } else {
+            false
         }
         if !matched {
             errors.push("$path: value did not match anyOf")

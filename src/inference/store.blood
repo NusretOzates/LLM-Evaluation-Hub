@@ -1,0 +1,669 @@
+/// SQLite persistence for connection profiles, dataset output formats, inference runs,
+/// request preview/test endpoints, and model endpoint admission gating.
+namespace hub.inference
+
+/// Returns all saved [[ConnectionProfile]] records ordered by name.
+pub fn list_profiles() -> Vec<ConnectionProfile> needs { sql.Db } fails { hub.util.HubError } {
+    let rows: Vec<PayloadRow> = try {
+        sql.query_as<PayloadRow>("SELECT payload FROM inference_profiles ORDER BY id", [])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let out: Vec<ConnectionProfile> = []
+    for r in rows {
+        let j = hub.util.parse_json_str(r.payload)?
+        out.push(parse_profile(j)?)
+    }
+    out
+}
+
+/// Fetches a [[ConnectionProfile]] by `profile_id` or fails with `404`.
+pub fn get_profile(profile_id: str) -> ConnectionProfile needs { sql.Db } fails { hub.util.HubError } {
+    let row_opt: Option<PayloadRow> = try {
+        sql.query_opt<PayloadRow>("SELECT payload FROM inference_profiles WHERE id = ?", [sql.text(profile_id)])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let .Some(row) = row_opt else {
+        fail hub.util.err_not_found("profile not found")
+    }
+    parse_profile(hub.util.parse_json_str(row.payload)?)?
+}
+
+/// Creates or updates a [[ConnectionProfile]], assigning a new UUID when `id` is empty.
+pub fn save_profile(body: std.json.Value) -> ConnectionProfile needs { sql.Db, std.sys.Random } fails { hub.util.HubError } {
+    let p = parse_profile(body)?
+    if p.id.len() == 0 {
+        p.id = hub.util.uuid_v4()
+    }
+    let payload = p.to_json_value().encode()
+    try {
+        let _ = sql.exec("INSERT OR REPLACE INTO inference_profiles VALUES (?, ?)", [sql.text(p.id), sql.text(payload)])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    p
+}
+
+/// Updates an existing model connection profile by `profile_id`.
+pub fn update_profile(profile_id: str, body: std.json.Value) -> ConnectionProfile needs { sql.Db } fails { hub.util.HubError } {
+    let _ = get_profile(profile_id)?
+    let p = parse_profile(body)?
+    if p.id.len() > 0 && p.id != profile_id {
+        fail hub.util.err_unprocessable("profile ID does not match the path")
+    }
+    p.id = profile_id.clone()
+    let payload = p.to_json_value().encode()
+    try {
+        let _ = sql.exec("INSERT OR REPLACE INTO inference_profiles VALUES (?, ?)", [sql.text(p.id), sql.text(payload)])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    p
+}
+
+/// Deletes a [[ConnectionProfile]] by `profile_id`.
+pub fn delete_profile(profile_id: str) needs { sql.Db } fails { hub.util.HubError } {
+    try {
+        let _ = sql.exec("DELETE FROM inference_profiles WHERE id = ?", [sql.text(profile_id)])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+}
+
+/// Returns the saved [[OutputFormat]] for `dataset_id`, or [[default_output_format]] if unset.
+pub fn get_output_format(dataset_id: str) -> OutputFormat needs { sql.Db } fails { hub.util.HubError } {
+    let _ = hub.catalog.get_by_id(dataset_id)?
+    let row_opt: Option<PayloadRow> = try {
+        sql.query_opt<PayloadRow>("SELECT payload FROM dataset_output_formats WHERE dataset_id = ?", [sql.text(dataset_id)])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    match row_opt {
+        .None => default_output_format(),
+        .Some(r) => parse_output_format(hub.util.parse_json_str(r.payload)?)?,
+    }
+}
+
+/// Validates and persists the default [[OutputFormat]] for `dataset_id`.
+pub fn save_output_format(dataset_id: str, body: std.json.Value) -> OutputFormat needs { sql.Db } fails { hub.util.HubError } {
+    let fmt = parse_output_format(body)?
+    validate_output_format(fmt)?
+    let _ = hub.catalog.get_by_id(dataset_id)?
+    try {
+        let _ = sql.exec(
+            "INSERT OR REPLACE INTO dataset_output_formats VALUES (?, ?)",
+            [sql.text(dataset_id), sql.text(fmt.to_json_value().encode())],
+        )?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    fmt
+}
+
+// ============================================================================
+// Preview, Test, and Inference Runs
+// ============================================================================
+
+/// Compiles and returns the exact Chat Completions payload for a single dataset example without sending it.
+pub fn preview_example_request(body: std.json.Value) -> std.json.Value needs { sql.Db } fails { hub.util.HubError } {
+    let profile_id = hub.util.obj_req_str(body, "profile_id")?
+    let dataset_id = hub.util.obj_req_str(body, "dataset_id")?
+    let ordinal: i64 = hub.util.obj_i64(body, "ordinal") ?? 0
+    if ordinal < 0 { fail hub.util.err_unprocessable("ordinal must be >= 0") }
+    let gen = match hub.util.obj_get(body, "generation") {
+        .Some(gv) => if gv.is_null() { default_generation() } else { parse_generation(gv)? },
+        .None => default_generation(),
+    }
+    let out = match hub.util.obj_get(body, "output") {
+        .Some(ov) => if ov.is_null() { default_output_format() } else { parse_output_format(ov)? },
+        .None => default_output_format(),
+    }
+    let profile = get_profile(profile_id)?
+    let rows = hub.catalog.load_dataset_rows(dataset_id, ordinal, 1)?
+    if rows.len() == 0 {
+        fail hub.util.err_not_found("row not found")
+    }
+    compile_request(profile, gen, out, rows[0].example)?
+}
+
+/// Executes a live single-row inference test call under the shared model-endpoint admission lock.
+pub fn test_example_request(
+    body: std.json.Value,
+    admission: Shared<Atomic<u64>>,
+) -> std.json.Value needs { sql.Db, http.Client, std.sys.Clock, std.sys.Env } fails { hub.util.HubError } {
+    if !try_acquire_admission(admission) {
+        fail hub.util.err_conflict("tests are unavailable while a run is active")
+    }
+    defer release_admission(admission)
+
+    let profile_id = hub.util.obj_req_str(body, "profile_id")?
+    let dataset_id = hub.util.obj_req_str(body, "dataset_id")?
+    let ordinal: i64 = hub.util.obj_i64(body, "ordinal") ?? 0
+    let gen = match hub.util.obj_get(body, "generation") {
+        .Some(gv) => if gv.is_null() { default_generation() } else { parse_generation(gv)? },
+        .None => default_generation(),
+    }
+    let out = match hub.util.obj_get(body, "output") {
+        .Some(ov) => if ov.is_null() { default_output_format() } else { parse_output_format(ov)? },
+        .None => default_output_format(),
+    }
+    let timeout_secs: f64 = hub.util.obj_f64(body, "timeout_seconds") ?? 120.0
+    let retries: i64 = hub.util.obj_i64(body, "retries") ?? 2
+    let rpm: i64 = hub.util.obj_i64(body, "rpm") ?? 60
+    if timeout_secs <= 0.0 || retries < 0 || retries > 10 || rpm < 1 {
+        fail hub.util.err_unprocessable("invalid test execution parameters")
+    }
+
+    let profile = get_profile(profile_id)?
+    let api_key: Option<str> = match profile.api_key_env {
+        .Some(env_name) => {
+            let val = std.sys.Env.var(env_name)
+            if val is .Some(k) && k.len() > 0 { .Some(k) }
+            else { fail hub.util.err_unprocessable("configured API key environment variable is missing") }
+        },
+        .None => .None,
+    }
+    let rows = hub.catalog.load_dataset_rows(dataset_id, ordinal, 1)?
+    if rows.len() == 0 {
+        fail hub.util.err_not_found("row not found")
+    }
+    let payload = compile_request(profile, gen, out, rows[0].example)?
+    let lim = ratelimit.Limiter.new(ratelimit.Config {
+        rate: ratelimit.Rate.per_minute(rpm.to_u64()),
+        burst: rpm.to_u64(),
+    })
+    let (res, auth_failed) = send_chat_completion(
+        profile, api_key, payload, out, dataset_id, ordinal, rows[0].source_index, timeout_secs, retries, mut lim,
+    )
+    if auth_failed {
+        fail hub.util.err_bad_gateway("endpoint authentication failed")
+    }
+    res.to_json_value()
+}
+
+/// Non-blocking CAS acquisition of the single-slot model-endpoint admission lock.
+pub fn try_acquire_admission(admission: Shared<Atomic<u64>>) -> bool {
+    Shared.with(admission) { a =>
+        let (_, swapped) = a.compare_exchange(0, 1, std.sync.Ordering.AcqRel, std.sync.Ordering.Acquire)
+        swapped
+    }
+}
+
+/// Releases the shared model-endpoint admission lock.
+pub fn release_admission(admission: Shared<Atomic<u64>>) {
+    Shared.with(admission) { a =>
+        a.store(0, std.sync.Ordering.Release)
+    }
+}
+
+/// Freezes profile, datasets, output formats, and generation settings into a new queued inference run.
+pub fn create_run(body: std.json.Value) -> std.json.Value needs { sql.Db, std.sys.Clock, std.sys.Random } fails { hub.util.HubError } {
+    let allowed: [str; 10] = [
+        "name", "dataset_ids", "tags", "profile_id", "generation",
+        "output_overrides", "concurrency", "rpm", "timeout_seconds", "retries",
+    ]
+    hub.util.obj_forbid_unknown(body, allowed)?
+    let profile_id = hub.util.obj_req_str(body, "profile_id")?
+    let profile = get_profile(profile_id)?
+    let raw_name = (hub.util.obj_opt_str(body, "name")? ?? "").trim()
+    let ds_id_list = hub.util.obj_str_vec(body, "dataset_ids")?
+    let tag_list = hub.util.obj_str_vec(body, "tags")?
+    let generation = match hub.util.obj_get(body, "generation") {
+        .Some(gv) => if gv.is_null() { default_generation() } else { parse_generation(gv)? },
+        .None => default_generation(),
+    }
+    let overrides: Map<str, OutputFormat> = Map.new()
+    if hub.util.obj_get(body, "output_overrides") is .Some(ov) && !ov.is_null() {
+        if !ov.is_object() { fail hub.util.err_unprocessable("output_overrides must be an object") }
+        for pair in hub.util.obj_entries(ov) {
+            let fmt = parse_output_format(pair.1)?
+            validate_output_format(fmt)?
+            overrides.insert(pair.0.clone(), move fmt)
+        }
+    }
+    let concurrency: i64 = hub.util.obj_i64(body, "concurrency") ?? 4
+    let rpm: i64 = hub.util.obj_i64(body, "rpm") ?? 60
+    let timeout_seconds: f64 = hub.util.obj_f64(body, "timeout_seconds") ?? 120.0
+    let retries: i64 = hub.util.obj_i64(body, "retries") ?? 2
+    if concurrency < 1 || concurrency > 100 || rpm < 1 || timeout_seconds <= 0.0 || retries < 0 || retries > 10 {
+        fail hub.util.err_unprocessable("invalid run execution limits")
+    }
+
+    let ds_set: Set<str> = Set.new()
+    for id in ds_id_list { let _ = ds_set.insert(id.clone()) }
+    for tag in tag_list {
+        for rec in hub.catalog.list_datasets(.Some(tag.clone()))? {
+            let _ = ds_set.insert(rec.id.clone())
+        }
+    }
+    let sorted_ids: Vec<str> = []
+    for id in ds_set.items_view() { sorted_ids.push(id.clone()) }
+    sorted_ids.sort()
+    if sorted_ids.len() == 0 {
+        fail hub.util.err_unprocessable("select at least one dataset")
+    }
+
+    // Preflight all selected datasets and rows
+    let frozen_ds: Vec<(hub.catalog.DatasetView, OutputFormat)> = []
+    let dataset_names: Vec<str> = []
+    let total: i64 = 0
+    for did in sorted_ids {
+        // Ensure active (not trashed)
+        let active_cnt: i64 = try {
+            sql.scalar<i64>("SELECT count(*) FROM datasets WHERE id = ? AND trashed_at IS NULL AND purge_pending = 0", [sql.text(did)])?
+        } catch {
+            e => fail hub.util.err_sql(e),
+        }
+        if active_cnt == 0 {
+            fail hub.util.err_unprocessable("selected dataset is unavailable")
+        }
+        let rec = hub.catalog.get_by_id(did)?
+        let out_fmt = match overrides.lookup(did) {
+            .Some(of) => of,
+            .None => get_output_format(did)?,
+        }
+        validate_output_format(out_fmt)?
+        let offset: i64 = 0
+        while offset < rec.rows_kept {
+            let rows = hub.catalog.load_dataset_rows(did, offset, 100)?
+            if rows.len() == 0 { break }
+            for r in rows {
+                try {
+                    let _ = compile_request(profile, generation, out_fmt, r.example)?
+                } catch {
+                    err => fail hub.util.err_unprocessable("${rec.name} source row ${r.source_index}: ${err.detail}"),
+                }
+            }
+            offset += rows.len().to_i64()
+        }
+        dataset_names.push(rec.name.clone())
+        total += rec.rows_kept
+        frozen_ds.push((rec, out_fmt))
+    }
+
+    let default_name: str = if dataset_names.len() == 1 {
+        "${profile.name} · ${dataset_names[0]}"
+    } else if dataset_names.len() == 2 {
+        "${profile.name} · ${dataset_names[0]}, ${dataset_names[1]}"
+    } else {
+        let extra = dataset_names.len() - 2
+        "${profile.name} · ${dataset_names[0]}, ${dataset_names[1]} +$extra"
+    }
+    let run_name = if raw_name.len() > 0 { raw_name } else { default_name }
+    let run_id = hub.util.uuid_v4()
+    let ts = hub.util.now_iso()
+
+    let ov_obj = std.json.object()
+    overrides.for_each { k, v => ov_obj.push(k, v.to_json_value()) }
+    let frozen_spec = std.json.object()
+    frozen_spec.push("name", hub.util.j_str(run_name))
+    frozen_spec.push("dataset_ids", hub.util.j_str_list(ds_id_list))
+    frozen_spec.push("tags", hub.util.j_str_list(tag_list))
+    frozen_spec.push("profile_id", hub.util.j_str(profile_id))
+    frozen_spec.push("profile", profile.to_json_value())
+    frozen_spec.push("generation", generation.to_json_value())
+    frozen_spec.push("output_overrides", ov_obj.finish())
+    frozen_spec.push("concurrency", hub.util.j_int(concurrency))
+    frozen_spec.push("rpm", hub.util.j_int(rpm))
+    frozen_spec.push("timeout_seconds", hub.util.j_f64(timeout_seconds))
+    frozen_spec.push("retries", hub.util.j_int(retries))
+
+    try {
+        let _ = sql.exec(
+            "INSERT INTO inference_runs (id, name, state, created_at, updated_at, spec, total, error) VALUES (?, ?, 'queued', ?, ?, ?, ?, NULL)",
+            [sql.text(run_id), sql.text(run_name), sql.text(ts), sql.text(ts), sql.text(frozen_spec.finish().encode()), sql.int(total)],
+        )?
+        for pair in frozen_ds {
+            let rec = pair.0
+            let fmt = pair.1
+            let _ = sql.exec(
+                "INSERT INTO inference_run_datasets (run_id, dataset_id, name, rows_kept, output_format, snapshot_format_version) VALUES (?, ?, ?, ?, ?, ?)",
+                [sql.text(run_id), sql.text(rec.id), sql.text(rec.name), sql.int(rec.rows_kept), sql.text(fmt.to_json_value().encode()), sql.int(rec.snapshot_format_version)],
+            )?
+        }
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    get_run_json(run_id, true)?
+}
+
+/// Returns an inference run view with latency/token aggregates and optional linked evaluation summaries.
+pub fn get_run_json(run_id: str, include_evaluations: bool) -> std.json.Value needs { sql.Db } fails { hub.util.HubError } {
+    let row_opt: Option<RunSqlRow> = try {
+        sql.query_opt<RunSqlRow>("SELECT id, name, state, created_at, updated_at, spec, total, error FROM inference_runs WHERE id = ?", [sql.text(run_id)])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let .Some(row) = row_opt else {
+        fail hub.util.err_not_found("run not found")
+    }
+    let ds_rows: Vec<RunDatasetSqlRow> = try {
+        sql.query_as<RunDatasetSqlRow>(
+            "SELECT dataset_id, name, rows_kept, output_format, snapshot_format_version FROM inference_run_datasets WHERE run_id = ? ORDER BY name",
+            [sql.text(run_id)],
+        )?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let res_rows: Vec<PayloadRow> = try {
+        sql.query_as<PayloadRow>("SELECT payload FROM inference_results WHERE run_id = ?", [sql.text(run_id)])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+
+    let completed: i64 = 0
+    let error_count: i64 = 0
+    let lat_sum: f64 = 0.0
+    let lat_cnt: i64 = 0
+    let total_prompt_tokens: i64 = 0
+    let total_completion_tokens: i64 = 0
+    let ds_completed: Map<str, i64> = Map.new()
+    let ds_errors: Map<str, i64> = Map.new()
+
+    for rr in res_rows {
+        let j = hub.util.parse_json_str(rr.payload)?
+        completed += 1
+        let did = hub.util.obj_str(j, "dataset_id") ?? ""
+        let c0 = ds_completed.lookup(did) ?? 0
+        ds_completed.insert(did.clone(), c0 + 1)
+        let st = hub.util.obj_str(j, "status") ?? "error"
+        if st != "ok" {
+            error_count += 1
+            let e0 = ds_errors.lookup(did) ?? 0
+            ds_errors.insert(did.clone(), e0 + 1)
+        }
+        if hub.util.obj_f64(j, "latency_ms") is .Some(lm) {
+            lat_sum += lm
+            lat_cnt += 1
+        }
+        if hub.util.obj_get(j, "usage") is .Some(uv) && uv.is_object() {
+            if hub.util.obj_i64(uv, "prompt_tokens") is .Some(pt) { total_prompt_tokens += pt }
+            if hub.util.obj_i64(uv, "completion_tokens") is .Some(ct) { total_completion_tokens += ct }
+        }
+    }
+    let avg_latency: Option<f64> = if lat_cnt > 0 { .Some(lat_sum / lat_cnt.to_f64()) } else { .None }
+
+    let eval_count: i64 = try {
+        sql.scalar<i64>("SELECT count(*) FROM evaluation_runs WHERE source_inference_run_id = ?", [sql.text(run_id)])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+
+    let linked_evals: Vec<std.json.Value> = []
+    if include_evaluations {
+        let eval_rows: Vec<EvalRunBriefRow> = try {
+            sql.query_as<EvalRunBriefRow>(
+                "SELECT id, state, settings, total, created_at FROM evaluation_runs WHERE source_inference_run_id = ? ORDER BY created_at DESC",
+                [sql.text(run_id)],
+            )?
+        } catch {
+            e => fail hub.util.err_sql(e),
+        }
+        for er in eval_rows {
+            let settings = hub.util.parse_json_str(er.settings)?
+            let method_id = hub.util.obj_str(settings, "method_id") ?? ""
+            let method_label = if method_id == "exact_match" { "Exact match" } else if method_id == "llm_judge" { "LLM judge" } else { method_id.clone() }
+            let er_results: Vec<EvalResBriefRow> = try {
+                sql.query_as<EvalResBriefRow>("SELECT status, scores FROM evaluation_results WHERE run_id = ?", [sql.text(er.id)])?
+            } catch {
+                e => fail hub.util.err_sql(e),
+            }
+            let er_completed: i64 = er_results.len().to_i64()
+            let scored: i64 = 0
+            let sums: Map<str, f64> = Map.new()
+            for r in er_results {
+                if r.status == "scored" && r.scores is .Some(ss) {
+                    scored += 1
+                    let sj = hub.util.parse_json_str(ss)?
+                    for pair in hub.util.obj_entries(sj) {
+                        if pair.1.as_f64() is .Some(fv) {
+                            let prev = sums.lookup(pair.0) ?? 0.0
+                            sums.insert(pair.0.clone(), prev + fv)
+                        }
+                    }
+                }
+            }
+            let cov: f64 = if er.total > 0 { scored.to_f64() / er.total.to_f64() } else { 0.0 }
+            let means_o = std.json.object()
+            if hub.util.obj_get(settings, "metrics") is .Some(mv) {
+                for m in hub.util.list_items(mv) {
+                    if hub.util.obj_str(m, "name") is .Some(mn) {
+                        if scored > 0 {
+                            let s = sums.lookup(mn) ?? 0.0
+                            means_o.push(mn, hub.util.j_f64(s / scored.to_f64()))
+                        } else {
+                            means_o.push(mn, hub.util.j_null())
+                        }
+                    }
+                }
+            }
+            let le = std.json.object()
+            le.push("id", hub.util.j_str(er.id))
+            le.push("name", hub.util.j_str(hub.util.obj_str(settings, "name") ?? "Evaluation"))
+            le.push("state", hub.util.j_str(er.state))
+            le.push("method_id", hub.util.j_str(method_id))
+            le.push("method_label", hub.util.j_str(method_label))
+            le.push("created_at", hub.util.j_str(er.created_at))
+            le.push("completed", hub.util.j_int(er_completed))
+            le.push("total", hub.util.j_int(er.total))
+            le.push("coverage", hub.util.j_f64(cov))
+            le.push("means", means_o.finish())
+            linked_evals.push(le.finish())
+        }
+    }
+
+    let datasets_arr: Vec<std.json.Value> = []
+    for d in ds_rows {
+        let avail: i64 = try {
+            sql.scalar<i64>("SELECT count(*) FROM datasets WHERE id = ? AND purge_pending = 0", [sql.text(d.dataset_id)])?
+        } catch {
+            e => fail hub.util.err_sql(e),
+        }
+        let out_v = hub.util.parse_json_str(d.output_format)?
+        let d_obj = std.json.object()
+        d_obj.push("id", hub.util.j_str(d.dataset_id))
+        d_obj.push("name", hub.util.j_str(d.name))
+        d_obj.push("snapshot_format_version", hub.util.j_int(d.snapshot_format_version))
+        d_obj.push("rows", hub.util.j_int(d.rows_kept))
+        d_obj.push("output", out_v)
+        d_obj.push("completed", hub.util.j_int(ds_completed.lookup(d.dataset_id) ?? 0))
+        d_obj.push("errors", hub.util.j_int(ds_errors.lookup(d.dataset_id) ?? 0))
+        d_obj.push("input_available", hub.util.j_bool(avail > 0))
+        datasets_arr.push(d_obj.finish())
+    }
+
+    let spec_j = hub.util.parse_json_str(row.spec)?
+    let profile_name: str = match hub.util.obj_get(spec_j, "profile") {
+        .Some(pj) => hub.util.obj_str(pj, "name") ?? "",
+        .None => "",
+    }
+    let model_name: str = match hub.util.obj_get(spec_j, "profile") {
+        .Some(pj) => hub.util.obj_str(pj, "model") ?? "",
+        .None => "",
+    }
+
+    let out = std.json.object()
+    out.push("id", hub.util.j_str(row.id))
+    out.push("name", hub.util.j_str(row.name))
+    out.push("state", hub.util.j_str(row.state))
+    out.push("error", hub.util.j_opt_str(row.error))
+    out.push("created_at", hub.util.j_str(row.created_at))
+    out.push("updated_at", hub.util.j_str(row.updated_at))
+    out.push("profile_name", hub.util.j_str(profile_name))
+    out.push("model", hub.util.j_str(model_name))
+    out.push("spec", spec_j)
+    out.push("completed", hub.util.j_int(completed))
+    out.push("total", hub.util.j_int(row.total))
+    out.push("error_count", hub.util.j_int(error_count))
+    out.push("avg_latency_ms", hub.util.j_opt_f64(avg_latency))
+    out.push("total_prompt_tokens", hub.util.j_int(total_prompt_tokens))
+    out.push("total_completion_tokens", hub.util.j_int(total_completion_tokens))
+    out.push("evaluation_count", hub.util.j_int(eval_count))
+    out.push("linked_evaluations", hub.util.j_list(linked_evals))
+    out.push("datasets", hub.util.j_list(datasets_arr))
+    out.finish()
+}
+
+/// Returns all inference runs ordered newest-first.
+pub fn list_runs_json() -> Vec<std.json.Value> needs { sql.Db } fails { hub.util.HubError } {
+    let ids: Vec<IdRow> = try {
+        sql.query_as<IdRow>("SELECT id FROM inference_runs ORDER BY created_at DESC", [])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let out: Vec<std.json.Value> = []
+    for row in ids {
+        out.push(get_run_json(row.id, false)?)
+    }
+    out
+}
+
+/// Deletes an inference run and its results unless referenced by an active evaluation.
+pub fn delete_run(run_id: str) needs { sql.Db } fails { hub.util.HubError } {
+    let row_opt: Option<RunSqlRow> = try {
+        sql.query_opt<RunSqlRow>("SELECT id, name, state, created_at, updated_at, spec, total, error FROM inference_runs WHERE id = ?", [sql.text(run_id)])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let .Some(row) = row_opt else { fail hub.util.err_not_found("run not found") }
+    if row.state != "completed" && row.state != "canceled" && row.state != "interrupted" {
+        fail hub.util.err_conflict("Cancel the run and wait for it to stop before deleting it.")
+    }
+    let dep: i64 = try {
+        sql.scalar<i64>(
+            "SELECT count(*) FROM evaluation_runs WHERE source_inference_run_id = ? AND state IN ('queued','running','interrupted','canceling')",
+            [sql.text(run_id)],
+        )?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    if dep > 0 {
+        fail hub.util.err_conflict("run is required by an unfinished evaluation")
+    }
+    try {
+        let _ = sql.exec("DELETE FROM inference_results WHERE run_id = ?", [sql.text(run_id)])?
+        let _ = sql.exec("DELETE FROM inference_run_datasets WHERE run_id = ?", [sql.text(run_id)])?
+        let _ = sql.exec("DELETE FROM inference_runs WHERE id = ?", [sql.text(run_id)])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+}
+
+/// Returns a paginated slice of recorded inference results, optionally filtered by dataset or errors.
+pub fn results_page_json(
+    run_id: str,
+    offset: i64,
+    limit: i64,
+    dataset_id: Option<str>,
+    errors_only: bool,
+) -> std.json.Value needs { sql.Db } fails { hub.util.HubError } {
+    let _ = get_run_json(run_id, false)?
+    let rows: Vec<PayloadRow> = match dataset_id {
+        .Some(did) => try {
+            sql.query_as<PayloadRow>(
+                "SELECT payload FROM inference_results WHERE run_id = ? AND dataset_id = ? ORDER BY dataset_id, ordinal",
+                [sql.text(run_id), sql.text(did)],
+            )?
+        } catch {
+            e => fail hub.util.err_sql(e),
+        },
+        .None => try {
+            sql.query_as<PayloadRow>(
+                "SELECT payload FROM inference_results WHERE run_id = ? ORDER BY dataset_id, ordinal",
+                [sql.text(run_id)],
+            )?
+        } catch {
+            e => fail hub.util.err_sql(e),
+        },
+    }
+    let filtered: Vec<std.json.Value> = []
+    for r in rows {
+        let j = hub.util.parse_json_str(r.payload)?
+        if errors_only {
+            let st = hub.util.obj_str(j, "status") ?? "error"
+            if st == "ok" { continue }
+        }
+        filtered.push(j)
+    }
+    let total: i64 = filtered.len().to_i64()
+    let page: Vec<std.json.Value> = []
+    let start: u64 = if offset < 0 { 0 } else { offset.to_u64() }
+    let end: u64 = std.num.min<u64>(start + limit.to_u64(), filtered.len())
+    for i in start..end {
+        page.push(filtered[i].clone())
+    }
+    let o = std.json.object()
+    o.push("results", hub.util.j_list(page))
+    o.push("total", hub.util.j_int(total))
+    o.push("offset", hub.util.j_int(offset))
+    o.push("limit", hub.util.j_int(limit))
+    o.finish()
+}
+
+/// Returns the original dataset example input for `(run_id, dataset_id, ordinal)`.
+pub fn run_input_json(run_id: str, dataset_id: str, ordinal: i64) -> std.json.Value needs { sql.Db } fails { hub.util.HubError } {
+    let _ = get_run_json(run_id, false)?
+    let ds_opt: Option<RunDatasetSqlRow> = try {
+        sql.query_opt<RunDatasetSqlRow>(
+            "SELECT dataset_id, name, rows_kept, output_format, snapshot_format_version FROM inference_run_datasets WHERE run_id = ? AND dataset_id = ?",
+            [sql.text(run_id), sql.text(dataset_id)],
+        )?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let .Some(ds) = ds_opt else { fail hub.util.err_not_found("input is unavailable") }
+    if ordinal < 0 || ordinal >= ds.rows_kept {
+        fail hub.util.err_not_found("input is unavailable")
+    }
+    let rows = hub.catalog.load_dataset_rows(dataset_id, ordinal, 1)?
+    if rows.len() == 0 {
+        fail hub.util.err_not_found("input is unavailable")
+    }
+    let o = std.json.object()
+    o.push("ordinal", hub.util.j_int(rows[0].ordinal))
+    o.push("source_index", hub.util.j_int(rows[0].source_index))
+    o.push("example", rows[0].example.to_json_value())
+    o.finish()
+}
+
+/// Cancels a queued inference run immediately or marks a running run as `canceling`.
+pub fn cancel_run(run_id: str) needs { sql.Db, std.sys.Clock } fails { hub.util.HubError } {
+    let ts = hub.util.now_iso()
+    try {
+        let _ = sql.exec(
+            "UPDATE inference_runs SET state = CASE WHEN state = 'running' THEN 'canceling' ELSE 'canceled' END, updated_at = ? WHERE id = ? AND state IN ('queued','running','interrupted')",
+            [sql.text(ts), sql.text(run_id)],
+        )?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+}
+
+/// Re-queues an interrupted or canceled inference run so remaining rows continue.
+pub fn resume_run(run_id: str) needs { sql.Db, std.sys.Clock } fails { hub.util.HubError } {
+    let dep: i64 = try {
+        sql.scalar<i64>(
+            "SELECT count(*) FROM evaluation_runs WHERE source_inference_run_id = ? AND state IN ('queued','running','interrupted','canceling')",
+            [sql.text(run_id)],
+        )?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    if dep > 0 {
+        fail hub.util.err_conflict("run is required by an unfinished evaluation")
+    }
+    let ts = hub.util.now_iso()
+    let changed: i64 = try {
+        sql.exec(
+            "UPDATE inference_runs SET state = 'queued', error = NULL, updated_at = ? WHERE id = ? AND state = 'interrupted'",
+            [sql.text(ts), sql.text(run_id)],
+        )?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    if changed == 0 {
+        fail hub.util.err_conflict("only interrupted runs can be resumed")
+    }
+}
+

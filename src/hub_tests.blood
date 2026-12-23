@@ -1,3 +1,5 @@
+/// Unit and integration tests covering pyeval, JSON Schema validation, tag/dataset catalog,
+/// imports, inference, evaluations, overview/comparison, and in-memory HTTP API routing.
 namespace hub
 
 priv fn test_cors() -> http.CorsConfig {

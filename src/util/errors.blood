@@ -1,0 +1,83 @@
+/// Structured domain errors, diagnostic payloads, and shared resource ceilings.
+namespace hub.util
+
+/// Maximum permitted JSON nesting depth across imported rows and processor output.
+pub const MAX_JSON_DEPTH: u64 = 64
+
+/// Maximum serialized UTF-8 byte size for a single dataset row or processor output (1 MiB).
+pub const MAX_ROW_BYTES: u64 = 1_048_576
+
+/// Maximum UTF-8 byte size for user-submitted Python processor or scoring source (64 KiB).
+pub const MAX_SOURCE_BYTES: u64 = 65_536
+
+/// Structured diagnostic payload returned by dataset import, preview, and validation routes.
+pub struct Diagnostic {
+    pub category: str
+    pub message: str
+    pub source_index: Option<i64> = .None
+    pub line: Option<i64> = .None
+    pub column: Option<i64> = .None
+    pub field_path: Option<str> = .None
+}
+
+/// Serializes `d` to the JSON object wire format expected by the workbench UI.
+pub fn Diagnostic.to_json_value(d: Diagnostic) -> std.json.Value {
+    let o = std.json.object()
+    o.push("category", j_str(d.category))
+    o.push("message", j_str(d.message))
+    o.push("source_index", j_opt_i64(d.source_index))
+    o.push("line", j_opt_i64(d.line))
+    o.push("column", j_opt_i64(d.column))
+    o.push("field_path", j_opt_str(d.field_path))
+    o.finish()
+}
+
+/// Uniform HTTP-aware application error propagated across backend services.
+///
+/// When `detail_json` is `.Some(v)`, the HTTP API emits `{"detail": v}`; otherwise it emits
+/// `{"detail": detail}` with HTTP status code `status`.
+pub struct HubError {
+    pub status: u16
+    pub detail: str
+    pub detail_json: Option<std.json.Value> = .None
+}
+
+/// Builds a `404 Not Found` error.
+pub fn err_not_found(msg: str) -> HubError {
+    HubError { status: 404, detail: msg.clone() }
+}
+
+/// Builds a `409 Conflict` error.
+pub fn err_conflict(msg: str) -> HubError {
+    HubError { status: 409, detail: msg.clone() }
+}
+
+/// Builds a `422 Unprocessable Content` validation error.
+pub fn err_unprocessable(msg: str) -> HubError {
+    HubError { status: 422, detail: msg.clone() }
+}
+
+/// Builds a `502 Bad Gateway` upstream model/endpoint error.
+pub fn err_bad_gateway(msg: str) -> HubError {
+    HubError { status: 502, detail: msg.clone() }
+}
+
+/// Builds a `500 Internal Server Error`.
+pub fn err_internal(msg: str) -> HubError {
+    HubError { status: 500, detail: msg.clone() }
+}
+
+/// Builds a `HubError` carrying a structured [[Diagnostic]] object as its `detail`.
+pub fn err_diag(status: u16, d: Diagnostic) -> HubError {
+    HubError {
+        status,
+        detail: d.message.clone(),
+        detail_json: .Some(d.to_json_value()),
+    }
+}
+
+/// Maps low-level `sql.Error` values to a safe user-facing `500` catalog storage error.
+pub fn err_sql(e: sql.Error) -> HubError {
+    let _ = e
+    HubError { status: 500, detail: "The catalog storage could not be read." }
+}

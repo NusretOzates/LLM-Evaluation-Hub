@@ -1,3 +1,5 @@
+/// HTTP API application layer (`HubApp`) registering all 63 catalog, import, inference,
+/// evaluation, overview, and comparison endpoints with CORS handling and `{"detail": ...}` errors.
 namespace hub.api
 
 priv const RT_HEALTH: u32 = 1
@@ -486,6 +488,8 @@ priv fn dispatch_route(
     }
 }
 
+/// HTTP application layer routing all 63 backend API endpoints, CORS preflight/headers,
+/// and structured JSON error formatting.
 pub layer HubApp(
     cache: std.sync.Shared<std.sync.Mutex<hub.imports.SampleCache>>,
     admission: std.sync.Shared<std.sync.Atomic<u64>>,

@@ -1,0 +1,384 @@
+/// OpenAI-compatible Chat Completions request compiler, HTTP transport with rate limiting
+/// and exponential backoff, and structured output response classifier.
+namespace hub.inference
+
+priv fn set_nested_path(body: std.json.Value, path: str, val: std.json.Value) -> std.json.Value fails { hub.util.HubError } {
+    let parts = path.split(".")
+    if parts.len() == 0 { fail hub.util.err_unprocessable("request body paths must contain non-empty segments") }
+    for p in parts {
+        if p.len() == 0 { fail hub.util.err_unprocessable("request body paths must contain non-empty segments") }
+    }
+    set_nested_rec(body, parts, 0, val, path)?
+}
+
+priv fn set_nested_rec(cur: std.json.Value, parts: Vec<str>, idx: u64, val: std.json.Value, full_path: str) -> std.json.Value fails { hub.util.HubError } {
+    if !cur.is_object() {
+        fail hub.util.err_unprocessable("conflicting request field: $full_path")
+    }
+    let key = parts[idx].clone()
+    if idx + 1 == parts.len() {
+        if hub.util.obj_has(cur, key) {
+            fail hub.util.err_unprocessable("conflicting request field: $full_path")
+        }
+        return hub.util.obj_set(cur, key, val)
+    }
+    let child = hub.util.obj_get(cur, key) ?? hub.util.j_empty_obj()
+    let updated_child = set_nested_rec(child, parts, idx + 1, val, full_path)?
+    hub.util.obj_set(cur, key, updated_child)
+}
+
+/// Compiles a [[ConnectionProfile]], [[Generation]], [[OutputFormat]], and example into a Chat Completions JSON body.
+pub fn compile_request(
+    profile: ConnectionProfile,
+    generation: Generation,
+    output: OutputFormat,
+    example: hub.records.ProcessedExample,
+) -> std.json.Value fails { hub.util.HubError } {
+    validate_output_format(output)?
+    let body = generation.advanced.clone()
+    for k in hub.util.obj_keys(body) {
+        if is_protected_field(k) {
+            fail hub.util.err_unprocessable("advanced parameters conflict with protected or common fields")
+        }
+    }
+    let messages: Vec<std.json.Value> = []
+    for raw_msg in example.conversation {
+        if hub.util.obj_get(raw_msg, "thinking") is .Some(tv) && !tv.is_null() {
+            fail hub.util.err_unprocessable("historical thinking is not supported")
+        }
+        if hub.util.obj_get(raw_msg, "content") is .Some(cv) && cv.is_array() {
+            for part in hub.util.list_items(cv) {
+                if !(hub.util.obj_str(part, "type") is .Some(pt) && pt == "text") {
+                    fail hub.util.err_unprocessable("media inputs are not supported")
+                }
+            }
+        }
+        let msg = raw_msg.clone()
+        if hub.util.obj_get(msg, "tool_calls") is .Some(tcv) && tcv.is_array() {
+            let calls: Vec<std.json.Value> = []
+            for call in hub.util.list_items(tcv) {
+                if hub.util.obj_get(call, "function") is .Some(fv) && fv.is_object() {
+                    let args_v = hub.util.obj_get(fv, "arguments") ?? hub.util.j_empty_obj()
+                    let args_str = if args_v.as_str() is .Some(s) { s } else { args_v.encode() }
+                    let new_f = hub.util.obj_set(fv, "arguments", hub.util.j_str(args_str))
+                    calls.push(hub.util.obj_set(call, "function", new_f))
+                } else {
+                    calls.push(call.clone())
+                }
+            }
+            msg = hub.util.obj_set(msg, "tool_calls", hub.util.j_list(calls))
+        }
+        messages.push(msg)
+    }
+    body = hub.util.obj_set(body, "model", hub.util.j_str(profile.model))
+    body = hub.util.obj_set(body, "messages", hub.util.j_list(messages))
+    body = hub.util.obj_set(body, "stream", hub.util.j_bool(false))
+    body = hub.util.obj_set(body, "n", hub.util.j_int(1))
+    if example.tools.len() > 0 {
+        body = hub.util.obj_set(body, "tools", hub.util.j_list(example.tools))
+    }
+    if generation.temperature is .Some(t) { body = hub.util.obj_set(body, "temperature", hub.util.j_f64(t)) }
+    if generation.top_p is .Some(tp) { body = hub.util.obj_set(body, "top_p", hub.util.j_f64(tp)) }
+    if generation.seed is .Some(sd) { body = hub.util.obj_set(body, "seed", hub.util.j_int(sd)) }
+    if generation.max_tokens is .Some(mt) { body = hub.util.obj_set(body, profile.max_tokens_field, hub.util.j_int(mt)) }
+    if generation.effort is .Some(eff) {
+        if profile.reasoning_mode != "effort" || !profile.effort_levels.contains(eff) {
+            fail hub.util.err_unprocessable("unsupported reasoning effort")
+        }
+        body = set_nested_path(body, profile.effort_path, hub.util.j_str(eff))?
+    }
+    if generation.thinking is .Some(th) {
+        if profile.reasoning_mode != "thinking" {
+            fail hub.util.err_unprocessable("thinking control is not supported")
+        }
+        body = set_nested_path(body, profile.thinking_path, hub.util.j_bool(th))?
+    }
+    if output.kind == "json_object" {
+        let rf = std.json.object()
+        rf.push("type", hub.util.j_str("json_object"))
+        body = hub.util.obj_set(body, "response_format", rf.finish())
+    } else if output.kind == "json_schema" {
+        let js = std.json.object()
+        js.push("name", hub.util.j_str("output"))
+        js.push("strict", hub.util.j_bool(output.strict))
+        js.push("schema", hub.util.j_opt_val(output.schema))
+        let rf = std.json.object()
+        rf.push("type", hub.util.j_str("json_schema"))
+        rf.push("json_schema", js.finish())
+        body = hub.util.obj_set(body, "response_format", rf.finish())
+    }
+    body
+}
+
+// ============================================================================
+// Chat Completions HTTP Transport
+// ============================================================================
+
+/// Classifies a Chat Completions JSON response, extracts content/tool calls, and validates structured output.
+pub fn interpret_response(raw: std.json.Value, mut result: RowResult, output: OutputFormat) {
+    result.raw_response = .Some(raw.clone())
+    let .Some(choices_v) = hub.util.obj_get(raw, "choices") else {
+        result.status = "invalid_response"
+        result.error = .Some("endpoint response has no completion choice")
+        return
+    }
+    let choices = hub.util.list_items(choices_v)
+    if choices.len() == 0 || !choices[0].is_object() {
+        result.status = "invalid_response"
+        result.error = .Some("endpoint response has no completion choice")
+        return
+    }
+    let choice = choices[0].clone()
+    let .Some(message) = hub.util.obj_get(choice, "message") else {
+        result.status = "invalid_response"
+        result.error = .Some("endpoint response has no assistant message")
+        return
+    }
+    if !message.is_object() {
+        result.status = "invalid_response"
+        result.error = .Some("endpoint response has no assistant message")
+        return
+    }
+    let content_opt: Option<str> = match hub.util.obj_get(message, "content") {
+        .None => .None,
+        .Some(cv) => {
+            if cv.is_null() { .None }
+            else if cv.as_str() is .Some(s) { .Some(s) }
+            else {
+                result.status = "invalid_response"
+                result.error = .Some("endpoint response has invalid message fields")
+                return
+            }
+        },
+    }
+    let calls_opt: Option<std.json.Value> = match hub.util.obj_get(message, "tool_calls") {
+        .None => .None,
+        .Some(tv) => {
+            if tv.is_null() { .None }
+            else if tv.is_array() { .Some(tv) }
+            else {
+                result.status = "invalid_response"
+                result.error = .Some("endpoint response has invalid message fields")
+                return
+            }
+        },
+    }
+    let finish_opt: Option<str> = match hub.util.obj_get(choice, "finish_reason") {
+        .None => .None,
+        .Some(fv) => {
+            if fv.is_null() { .None }
+            else if fv.as_str() is .Some(s) { .Some(s) }
+            else {
+                result.status = "invalid_response"
+                result.error = .Some("endpoint response has invalid message fields")
+                return
+            }
+        },
+    }
+    result.content = content_opt.clone()
+    result.tool_calls = calls_opt.clone()
+    result.finish_reason = finish_opt.clone()
+    result.usage = hub.util.obj_get(raw, "usage")
+    result.status = "ok"
+
+    let has_refusal: bool = match hub.util.obj_get(message, "refusal") {
+        .Some(rv) => {
+            if rv.is_null() { false }
+            else if rv.as_str() is .Some(rs) { rs.len() > 0 }
+            else if rv.as_bool() is .Some(rb) { rb }
+            else { true }
+        },
+        .None => false,
+    }
+    let has_calls: bool = match calls_opt {
+        .Some(cv) => hub.util.list_items(cv).len() > 0,
+        .None => false,
+    }
+    let has_content: bool = match content_opt.clone() {
+        .Some(s) => s.len() > 0,
+        .None => false,
+    }
+
+    if has_refusal {
+        result.status = "refusal"
+    } else if finish_opt is .Some(fr) && fr == "length" {
+        result.status = "truncated"
+    } else if has_calls && !has_content {
+        result.status = "tool_calls"
+    } else if output.kind != "text" {
+        let raw_text = content_opt ?? ""
+        let parsed_res: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(raw_text)
+        match parsed_res {
+            .Err(_) => {
+                result.status = "malformed_json"
+            },
+            .Ok(parsed) => {
+                let depth_check: Result<(), hub.util.HubError> = try hub.util.validate_json_depth(parsed, 0)
+                if depth_check.is_err() {
+                    result.status = "malformed_json"
+                    return
+                }
+                result.parsed = .Some(parsed.clone())
+                if output.kind == "json_object" {
+                    if !parsed.is_object() {
+                        result.validation_errors = ["expected a JSON object"]
+                        result.status = "schema_mismatch"
+                    }
+                } else if output.kind == "json_schema" {
+                    if output.schema is .Some(sch) {
+                        let errs = hub.jsonschema.validate(sch, parsed)
+                        if errs.len() > 0 {
+                            result.validation_errors = errs
+                            result.status = "schema_mismatch"
+                        }
+                    }
+                }
+            },
+        }
+    }
+}
+
+/// Resolves the `/chat/completions` endpoint URL from a profile's `base_url`.
+pub fn chat_completions_url(base_url: str) -> str {
+    let trimmed = if base_url.ends_with("/") {
+        let p: view str = base_url[..(base_url.len() - 1)]
+        p.to_owned()
+    } else {
+        base_url.clone()
+    }
+    "$trimmed/chat/completions"
+}
+
+/// Sends a rate-limited Chat Completions HTTP POST with retry/backoff, returning
+/// `(RowResult, auth_failed)` where `auth_failed` flags `401`/`403` responses.
+pub fn send_chat_completion(
+    profile: ConnectionProfile,
+    api_key: Option<str>,
+    body: std.json.Value,
+    output: OutputFormat,
+    dataset_id: str,
+    ordinal: i64,
+    source_index: i64,
+    timeout_secs: f64,
+    retries: i64,
+    mut limiter: ratelimit.Limiter,
+) -> (RowResult, bool) needs { http.Client, std.sys.Clock } {
+    let started_ns = std.sys.Clock.now()
+    let result = RowResult {
+        dataset_id: dataset_id.clone(),
+        ordinal,
+        source_index,
+        status: "error",
+    }
+    let url = chat_completions_url(profile.base_url)
+    let body_text = body.encode()
+    let timeout_ms: u64 = if timeout_secs > 0.0 { (timeout_secs * 1000.0).to_u64() } else { 120_000 }
+    let max_attempts: i64 = if retries < 0 { 1 } else { retries + 1 }
+
+    for attempt in 0..max_attempts {
+        // Rate limit wait
+        loop {
+            let now_ns = std.sys.Clock.now()
+            match limiter.check(now_ns) {
+                .Allowed => break,
+                .Denied { retry_after_ns } => {
+                    let wait_ms = (retry_after_ns / 1_000_000) + 1
+                    std.sys.Clock.sleep(std.time.millis(wait_ms.to_i64()))
+                },
+                .ExceedsBurst => break,
+            }
+        }
+        result.attempts = attempt + 1
+        let req = http.ClientRequest.post(url)
+            .with_json_body(body_text)
+            .with_timeout(http.ClientTimeout {
+                connect_ms: std.num.min<u64>(10_000, timeout_ms),
+                headers_ms: timeout_ms,
+                total_ms: timeout_ms,
+                idle_ms: timeout_ms,
+            })
+        if api_key is .Some(key) && key.len() > 0 {
+            let auth_res = try req.clone().with_bearer(key)
+            if auth_res is .Ok(authed) { req = authed }
+        }
+        let resp_res: Result<http.ClientResponse, http.ClientError> = try http.Client.execute(req)
+        let retry_wait_ms: u64 = 0
+        let should_retry: bool = false
+        match resp_res {
+            .Ok(resp) => {
+                if resp.status == 401 || resp.status == 403 {
+                    result.latency_ms = .Some(((std.sys.Clock.now() - started_ns).to_f64()) / 1_000_000.0)
+                    return (result, true)
+                }
+                if resp.status >= 200 && resp.status < 300 {
+                    result.error = .None
+                    let text_res = try std.bytes.to_str(resp.body.view_of())
+                    match text_res {
+                        .Err(_) => {
+                            result.status = "invalid_response"
+                            result.error = .Some("endpoint response is not valid UTF-8")
+                        },
+                        .Ok(resp_text) => {
+                            let j_res = try std.json.Value.parse(resp_text)
+                            match j_res {
+                                .Err(_) => {
+                                    result.raw_response = .Some(hub.util.j_str(resp_text))
+                                    result.status = "invalid_response"
+                                    result.error = .Some("endpoint response is not valid JSON")
+                                },
+                                .Ok(raw_j) => {
+                                    if raw_j.is_object() {
+                                        interpret_response(raw_j, mut result, output)
+                                    } else {
+                                        result.raw_response = .Some(raw_j)
+                                        result.status = "invalid_response"
+                                        result.error = .Some("endpoint response is not a JSON object")
+                                    }
+                                },
+                            }
+                        },
+                    }
+                    break
+                }
+                result.error = .Some("endpoint returned HTTP ${resp.status}")
+                if resp.status == 429 || resp.status >= 500 {
+                    should_retry = true
+                    let ra = resp.headers.get("retry-after")
+                    retry_wait_ms = compute_retry_ms(ra, attempt)
+                } else {
+                    break
+                }
+            },
+            .Err(_) => {
+                result.error = .Some("connection or timeout failure")
+                should_retry = true
+                retry_wait_ms = compute_retry_ms(.None, attempt)
+            },
+        }
+        if should_retry && attempt + 1 < max_attempts {
+            std.sys.Clock.sleep(std.time.millis(retry_wait_ms.to_i64()))
+        } else {
+            break
+        }
+    }
+    result.latency_ms = .Some(((std.sys.Clock.now() - started_ns).to_f64()) / 1_000_000.0)
+    (result, false)
+}
+
+priv fn compute_retry_ms(header: Option<str>, attempt: i64) -> u64 {
+    if header is .Some(h) {
+        let parsed = try std.num.parse_f64(h.trim())
+        if parsed is .Ok(secs) && secs >= 0.0 && std.f64.is_finite(secs) {
+            return (secs * 1000.0).to_u64()
+        }
+    }
+    let shift: u64 = if attempt < 0 { 0 } else if attempt > 6 { 6 } else { attempt.to_u64() }
+    let secs: u64 = 1u64 << shift
+    let capped = if secs > 60 { 60 } else { secs }
+    capped * 1000
+}
+
+// ============================================================================
+// Profiles & Output Formats Persistence
+// ============================================================================
+

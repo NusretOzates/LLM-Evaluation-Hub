@@ -1,5 +1,8 @@
+/// Canonical dataset example representation (`ProcessedExample`) and strict validation
+/// for conversation messages, content parts, tool definitions, and segment mappings.
 namespace hub.records
 
+/// Validated conversation example stored per row in `dataset_rows`.
 pub struct ProcessedExample {
     pub conversation: Vec<std.json.Value>
     pub expected_output: Option<std.json.Value>
@@ -8,6 +11,7 @@ pub struct ProcessedExample {
     pub segments: Map<str, str>
 }
 
+/// Serializes a [[ProcessedExample]] to its canonical JSON wire representation with sorted segment keys.
 pub fn ProcessedExample.to_json_value(ex: ProcessedExample) -> std.json.Value {
     let o = std.json.object()
     o.push("conversation", hub.util.j_list(ex.conversation))
@@ -27,6 +31,7 @@ pub fn ProcessedExample.to_json_value(ex: ProcessedExample) -> std.json.Value {
     o.finish()
 }
 
+/// Validates a raw JSON dictionary returned by a dataset processor into a [[ProcessedExample]].
 pub fn validate_example(raw: std.json.Value) -> ProcessedExample fails { hub.util.HubError } {
     if !raw.is_object() {
         fail hub.util.err_diag(422, hub.util.Diagnostic {
@@ -130,6 +135,7 @@ priv fn field_err(path: str, msg: str) -> hub.util.HubError {
     })
 }
 
+/// Validates a single chat conversation message (`role`, `content`, `tool_calls`, `tool_call_id`).
 pub fn validate_message(msg: std.json.Value, idx: u64) -> std.json.Value fails { hub.util.HubError } {
     if !msg.is_object() {
         fail field_err("conversation[$idx]", "message must be an object")
@@ -375,6 +381,7 @@ priv fn validate_tool_definition(tool: std.json.Value, idx: u64) -> (std.json.Va
     (o.finish(), name)
 }
 
+/// Validates and deduplicates declared dataset segment column names.
 pub fn validate_segment_declaration(keys: Vec<str>) -> Vec<str> fails { hub.util.HubError } {
     let seen: Set<str> = Set.new()
     let out: Vec<str> = []
@@ -388,6 +395,7 @@ pub fn validate_segment_declaration(keys: Vec<str>) -> Vec<str> fails { hub.util
     out
 }
 
+/// Verifies that `ex.segments` contains the exact set of keys declared in `expected`.
 pub fn require_segments(ex: ProcessedExample, expected: Vec<str>) fails { hub.util.HubError } {
     if ex.segments.len() != expected.len() {
         fail field_err("segments", "Segment keys must match the first retained row.")

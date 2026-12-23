@@ -1,0 +1,217 @@
+/// Catalog SQLite DDL (schema version 8), initialization, and starter-seed copy helper.
+namespace hub.db
+
+/// SQLite `PRAGMA user_version` stamped on databases initialized by this backend.
+pub const CATALOG_SCHEMA_VERSION: i64 = 8
+
+priv const SCHEMA_SQL: str = """
+CREATE TABLE tags (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    parent_id TEXT REFERENCES tags(id),
+    path TEXT NOT NULL UNIQUE
+);
+CREATE TABLE datasets (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE,
+    created_at TEXT NOT NULL,
+    processor_id TEXT NOT NULL,
+    source_type TEXT NOT NULL,
+    repo_id TEXT,
+    config TEXT,
+    split TEXT,
+    revision TEXT,
+    resolved_sha TEXT,
+    row_limit INTEGER,
+    rows_loaded INTEGER NOT NULL,
+    rows_kept INTEGER NOT NULL,
+    rows_dropped INTEGER NOT NULL,
+    segment_keys TEXT NOT NULL,
+    snapshot_format_version INTEGER NOT NULL DEFAULT 2,
+    trashed_at TEXT,
+    purge_pending INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE dataset_rows (
+    dataset_id TEXT NOT NULL REFERENCES datasets(id),
+    ordinal INTEGER NOT NULL,
+    source_index INTEGER NOT NULL,
+    conversation TEXT NOT NULL,
+    expected_output TEXT,
+    extras TEXT NOT NULL,
+    tools TEXT NOT NULL,
+    segments TEXT NOT NULL,
+    PRIMARY KEY (dataset_id, ordinal)
+);
+CREATE TABLE dataset_tags (
+    dataset_id TEXT NOT NULL REFERENCES datasets(id),
+    tag_id TEXT NOT NULL REFERENCES tags(id),
+    PRIMARY KEY (dataset_id, tag_id)
+);
+CREATE TABLE processor_provenance (
+    dataset_id TEXT PRIMARY KEY REFERENCES datasets(id),
+    payload TEXT NOT NULL
+);
+CREATE TABLE import_previews (
+    id TEXT PRIMARY KEY,
+    spec TEXT NOT NULL,
+    expires_at TEXT NOT NULL
+);
+CREATE TABLE import_jobs (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    state TEXT NOT NULL,
+    phase TEXT NOT NULL,
+    rows_loaded INTEGER NOT NULL DEFAULT 0,
+    rows_kept INTEGER NOT NULL DEFAULT 0,
+    rows_dropped INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    dataset_id TEXT REFERENCES datasets(id),
+    error TEXT,
+    spec TEXT NOT NULL,
+    candidate_dataset_id TEXT NOT NULL UNIQUE,
+    idempotency_key TEXT NOT NULL UNIQUE
+);
+CREATE TABLE inference_profiles (
+    id TEXT PRIMARY KEY,
+    payload TEXT NOT NULL
+);
+CREATE TABLE dataset_output_formats (
+    dataset_id TEXT PRIMARY KEY REFERENCES datasets(id),
+    payload TEXT NOT NULL
+);
+CREATE TABLE inference_runs (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    state TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    spec TEXT NOT NULL,
+    total INTEGER NOT NULL,
+    error TEXT
+);
+CREATE TABLE inference_run_datasets (
+    run_id TEXT NOT NULL REFERENCES inference_runs(id),
+    dataset_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    rows_kept INTEGER NOT NULL,
+    output_format TEXT NOT NULL,
+    snapshot_format_version INTEGER NOT NULL DEFAULT 2,
+    PRIMARY KEY (run_id, dataset_id)
+);
+CREATE TABLE inference_results (
+    run_id TEXT NOT NULL REFERENCES inference_runs(id),
+    dataset_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    payload TEXT NOT NULL,
+    PRIMARY KEY (run_id, dataset_id, ordinal)
+);
+CREATE TABLE evaluation_definitions (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    settings TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE evaluation_runs (
+    id TEXT PRIMARY KEY,
+    source_inference_run_id TEXT NOT NULL,
+    source_run_name TEXT NOT NULL,
+    source_model TEXT NOT NULL,
+    state TEXT NOT NULL,
+    settings TEXT NOT NULL,
+    total INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    error TEXT
+);
+CREATE INDEX evaluation_source_dependency ON evaluation_runs(source_inference_run_id, state);
+CREATE TABLE evaluation_run_datasets (
+    run_id TEXT NOT NULL REFERENCES evaluation_runs(id),
+    dataset_id TEXT NOT NULL,
+    name TEXT NOT NULL,
+    snapshot_format_version INTEGER NOT NULL DEFAULT 2,
+    rows_kept INTEGER NOT NULL,
+    tags TEXT NOT NULL,
+    PRIMARY KEY (run_id, dataset_id)
+);
+CREATE INDEX evaluation_dataset_dependency ON evaluation_run_datasets(dataset_id, run_id);
+CREATE TABLE evaluation_inputs (
+    run_id TEXT NOT NULL,
+    dataset_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    source_index INTEGER NOT NULL,
+    source_result_present INTEGER NOT NULL,
+    source_status TEXT,
+    segments TEXT NOT NULL,
+    PRIMARY KEY (run_id, dataset_id, ordinal),
+    FOREIGN KEY (run_id, dataset_id) REFERENCES evaluation_run_datasets(run_id, dataset_id)
+);
+CREATE TABLE evaluation_results (
+    run_id TEXT NOT NULL,
+    dataset_id TEXT NOT NULL,
+    ordinal INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    stage TEXT NOT NULL,
+    result TEXT,
+    scores TEXT,
+    evidence TEXT,
+    error TEXT,
+    elapsed_ms REAL,
+    attempts INTEGER NOT NULL DEFAULT 0,
+    usage TEXT,
+    PRIMARY KEY (run_id, dataset_id, ordinal),
+    FOREIGN KEY (run_id, dataset_id, ordinal) REFERENCES evaluation_inputs(run_id, dataset_id, ordinal)
+);
+"""
+
+/// Initializes an empty SQLite database with [[CATALOG_SCHEMA_VERSION]], or verifies that an
+/// existing catalog database already matches [[CATALOG_SCHEMA_VERSION]].
+pub fn initialize_schema() needs { sql.Db, sql.sqlite.Sqlite } fails { hub.util.HubError } {
+    let ver: i64 = try {
+        sql.sqlite.Sqlite.pragma_i64("user_version")?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    if ver == CATALOG_SCHEMA_VERSION {
+        return
+    }
+    if ver != 0 {
+        fail hub.util.err_internal("unsupported catalog schema version: $ver")
+    }
+    let table_count: i64 = try {
+        sql.scalar<i64>("SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'", [])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    if table_count > 0 {
+        fail hub.util.err_internal("unsupported existing catalog schema")
+    }
+    try {
+        sql.exec_script(SCHEMA_SQL)?
+        sql.sqlite.Sqlite.pragma_exec("user_version = 8")?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+}
+
+/// Copies `seed_dir/catalog.sqlite` atomically into `catalog_dir` if no catalog database exists yet.
+/// Returns `true` when the starter catalog was copied, or `false` if a database was already present.
+pub fn ensure_starter_catalog(catalog_dir: str, seed_dir: str) -> bool needs { std.sys.Fs } fails { hub.util.HubError } {
+    let target_db = std.path.join(catalog_dir, "catalog.sqlite")
+    if (std.sys.Fs.exists(target_db) ?? false) {
+        return false
+    }
+    let seed_db = std.path.join(seed_dir, "catalog.sqlite")
+    if !(std.sys.Fs.exists(seed_db) ?? false) {
+        fail hub.util.err_internal("starter catalog is missing catalog.sqlite: $seed_dir")
+    }
+    try {
+        std.sys.Fs.make_dir_all(catalog_dir)?
+        let data = std.sys.Fs.read(seed_db)?
+        std.sys.Fs.write_atomic(target_db, data.view_of())?
+    } catch {
+        std.sys.IoError { .. } => fail hub.util.err_internal("failed to copy starter catalog"),
+    }
+    true
+}

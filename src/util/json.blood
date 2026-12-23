@@ -1,186 +1,38 @@
+/// JSON value constructors, strict accessors, structural equality, deterministic encoding,
+/// and depth/size budget validation for catalog and API payloads.
 namespace hub.util
 
-pub const MAX_JSON_DEPTH: u64 = 64
-pub const MAX_ROW_BYTES: u64 = 1_048_576
-pub const MAX_SOURCE_BYTES: u64 = 65_536
-
-pub struct Diagnostic {
-    pub category: str
-    pub message: str
-    pub source_index: Option<i64> = .None
-    pub line: Option<i64> = .None
-    pub column: Option<i64> = .None
-    pub field_path: Option<str> = .None
-}
-
-pub fn Diagnostic.to_json_value(d: Diagnostic) -> std.json.Value {
-    let o = std.json.object()
-    o.push("category", j_str(d.category))
-    o.push("message", j_str(d.message))
-    o.push("source_index", j_opt_i64(d.source_index))
-    o.push("line", j_opt_i64(d.line))
-    o.push("column", j_opt_i64(d.column))
-    o.push("field_path", j_opt_str(d.field_path))
-    o.finish()
-}
-
-pub struct HubError {
-    pub status: u16
-    pub detail: str
-    pub detail_json: Option<std.json.Value> = .None
-}
-
-pub fn err_not_found(msg: str) -> HubError {
-    HubError { status: 404, detail: msg.clone() }
-}
-
-pub fn err_conflict(msg: str) -> HubError {
-    HubError { status: 409, detail: msg.clone() }
-}
-
-pub fn err_unprocessable(msg: str) -> HubError {
-    HubError { status: 422, detail: msg.clone() }
-}
-
-pub fn err_bad_gateway(msg: str) -> HubError {
-    HubError { status: 502, detail: msg.clone() }
-}
-
-pub fn err_internal(msg: str) -> HubError {
-    HubError { status: 500, detail: msg.clone() }
-}
-
-pub fn err_diag(status: u16, d: Diagnostic) -> HubError {
-    HubError {
-        status,
-        detail: d.message.clone(),
-        detail_json: .Some(d.to_json_value()),
-    }
-}
-
-pub fn err_sql(e: sql.Error) -> HubError {
-    let _ = e
-    HubError { status: 500, detail: "The catalog storage could not be read." }
-}
-
-pub fn hex_nibble(n: u8) -> u8 {
-    if n < 10 { '0' + n } else { 'a' + (n - 10) }
-}
-
-pub fn bytes_to_hex(data: [u8]) -> str {
-    let b = std.bytes.Bytes.with_capacity(data.len() * 2)
-    for i in 0..data.len() {
-        let byte: u8 = data[i]
-        b.push_byte(hex_nibble(byte >> 4))
-        b.push_byte(hex_nibble(byte & 15))
-    }
-    b.to_str() ?? ""
-}
-
-pub fn sha256_hex(text: str) -> str {
-    let digest: [u8; 32] = std.crypto.sha256(text)
-    bytes_to_hex(digest)
-}
-
-pub fn uuid_v4() -> str needs { std.sys.Random } {
-    let raw: Vec<u8> = std.sys.Random.bytes(16) ?? [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
-    let bytes: [u8; 16] = [0; 16]
-    for i in 0..16u64 {
-        bytes[i] = if i < raw.len() { raw[i] } else { 0 }
-    }
-    bytes[6] = (bytes[6] & 0x0f) | 0x40
-    bytes[8] = (bytes[8] & 0x3f) | 0x80
-    let out = std.bytes.Bytes.with_capacity(36)
-    for i in 0..16u64 {
-        if i == 4 || i == 6 || i == 8 || i == 10 {
-            out.push_byte('-')
-        }
-        let v: u8 = bytes[i]
-        out.push_byte(hex_nibble(v >> 4))
-        out.push_byte(hex_nibble(v & 15))
-    }
-    out.to_str() ?? "00000000-0000-4000-8000-000000000000"
-}
-
-pub fn now_iso() -> str needs { std.sys.Clock } {
-    std.time.format_rfc3339(std.sys.Clock.wall())
-}
-
-pub fn future_iso(seconds: i64) -> str needs { std.sys.Clock } {
-    let now = std.sys.Clock.wall()
-    let target = std.time.Timestamp { ns: now.ns + seconds * 1_000_000_000 }
-    std.time.format_rfc3339(target)
-}
-
-pub fn is_expired(iso: str) -> bool needs { std.sys.Clock } {
-    let ts_opt: Option<std.time.Timestamp> = try {
-        .Some(std.time.parse_rfc3339(iso)?)
-    } catch {
-        std.Malformed { .. } => .None,
-    }
-    match ts_opt {
-        .Some(ts) => ts.ns <= std.sys.Clock.wall().ns,
-        .None => true,
-    }
-}
-
-pub fn ascii_lower(s: str) -> str {
-    let b = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let c: u8 = s.byte(i)
-        if c >= 'A' && c <= 'Z' {
-            b.push_byte(c + 32)
-        } else {
-            b.push_byte(c)
-        }
-    }
-    b.to_str() ?? s.clone()
-}
-
-pub fn ascii_upper(s: str) -> str {
-    let b = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let c: u8 = s.byte(i)
-        if c >= 'a' && c <= 'z' {
-            b.push_byte(c - 32)
-        } else {
-            b.push_byte(c)
-        }
-    }
-    b.to_str() ?? s.clone()
-}
-
-pub fn str_cmp_ci(a: str, b: str) -> Ordering {
-    let la = ascii_lower(a)
-    let lb = ascii_lower(b)
-    let c = la.cmp(lb)
-    if c is .Equal { a.cmp(b) } else { c }
-}
-
+/// Returns JSON `null`.
 pub fn j_null() -> std.json.Value {
     std.json.Value.Null
 }
 
+/// Wraps a boolean into a JSON value.
 pub fn j_bool(v: bool) -> std.json.Value {
     std.json.Value.Bool { value: v }
 }
 
+/// Wraps a signed 64-bit integer into a JSON number.
 pub fn j_int(v: i64) -> std.json.Value {
     std.json.Value.from_i64(v)
 }
 
+/// Wraps an unsigned 64-bit integer into a JSON number.
 pub fn j_u64(v: u64) -> std.json.Value {
     std.json.Value.from_u64(v)
 }
 
+/// Wraps an IEEE-754 float into a JSON number.
 pub fn j_f64(v: f64) -> std.json.Value {
     std.json.Value.from_f64(v)
 }
 
+/// Wraps a string into a JSON string value.
 pub fn j_str(v: str) -> std.json.Value {
     std.json.Value.Str { value: v.clone() }
 }
 
+/// Encodes an optional string as either a JSON string or `null`.
 pub fn j_opt_str(v: Option<str>) -> std.json.Value {
     match v {
         .Some(s) => j_str(s),
@@ -188,6 +40,7 @@ pub fn j_opt_str(v: Option<str>) -> std.json.Value {
     }
 }
 
+/// Encodes an optional integer as either a JSON number or `null`.
 pub fn j_opt_i64(v: Option<i64>) -> std.json.Value {
     match v {
         .Some(n) => j_int(n),
@@ -195,6 +48,7 @@ pub fn j_opt_i64(v: Option<i64>) -> std.json.Value {
     }
 }
 
+/// Encodes an optional float as either a JSON number or `null`.
 pub fn j_opt_f64(v: Option<f64>) -> std.json.Value {
     match v {
         .Some(n) => j_f64(n),
@@ -202,6 +56,7 @@ pub fn j_opt_f64(v: Option<f64>) -> std.json.Value {
     }
 }
 
+/// Encodes an optional JSON value as itself or `null`.
 pub fn j_opt_val(v: Option<std.json.Value>) -> std.json.Value {
     match v {
         .Some(x) => x.clone(),
@@ -209,6 +64,7 @@ pub fn j_opt_val(v: Option<std.json.Value>) -> std.json.Value {
     }
 }
 
+/// Converts a `Vec<std.json.Value>` into a JSON array.
 pub fn j_list(items: Vec<std.json.Value>) -> std.json.Value {
     let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
     for item in items {
@@ -217,6 +73,7 @@ pub fn j_list(items: Vec<std.json.Value>) -> std.json.Value {
     std.json.Value.List { items: b }
 }
 
+/// Converts a `Vec<str>` into a JSON array of strings.
 pub fn j_str_list(items: Vec<str>) -> std.json.Value {
     let b: buf<std.json.Value> = std.buf.new<std.json.Value>()
     for item in items {
@@ -225,10 +82,12 @@ pub fn j_str_list(items: Vec<str>) -> std.json.Value {
     std.json.Value.List { items: b }
 }
 
+/// Returns an empty JSON object `{}`.
 pub fn j_empty_obj() -> std.json.Value {
     std.json.object().finish()
 }
 
+/// Parses UTF-8 text as JSON, failing with `422` on syntax errors.
 pub fn parse_json_str(text: str) -> std.json.Value fails { HubError } {
     try {
         std.json.Value.parse(text)?
@@ -237,6 +96,7 @@ pub fn parse_json_str(text: str) -> std.json.Value fails { HubError } {
     }
 }
 
+/// Parses raw UTF-8 bytes as JSON, failing with `422` on syntax errors.
 pub fn parse_json_bytes(raw: [u8]) -> std.json.Value fails { HubError } {
     try {
         std.json.Value.parse_bytes(raw)?
@@ -245,10 +105,12 @@ pub fn parse_json_bytes(raw: [u8]) -> std.json.Value fails { HubError } {
     }
 }
 
+/// Returns `true` if `v` is a JSON object containing `key`.
 pub fn obj_has(v: std.json.Value, key: str) -> bool {
     v.get_view(key).is_some()
 }
 
+/// Returns an owned copy of `v[key]` if `v` is a JSON object containing `key`.
 pub fn obj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
     match v.get_view(key) {
         .Some(val) => .Some(val.to_owned()),
@@ -256,6 +118,7 @@ pub fn obj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
     }
 }
 
+/// Returns `v[key]` if present and a JSON string.
 pub fn obj_str(v: std.json.Value, key: str) -> Option<str> {
     match v.get_view(key) {
         .Some(val) => val.as_str(),
@@ -263,6 +126,7 @@ pub fn obj_str(v: std.json.Value, key: str) -> Option<str> {
     }
 }
 
+/// Reads required string field `key` from object `v`, failing `422` if absent or non-string.
 pub fn obj_req_str(v: std.json.Value, key: str) -> str fails { HubError } {
     match v.get_view(key) {
         .Some(val) => {
@@ -276,6 +140,8 @@ pub fn obj_req_str(v: std.json.Value, key: str) -> str fails { HubError } {
     }
 }
 
+/// Reads optional string field `key` from `v`, treating absent or `null` as `.None`
+/// and rejecting non-string values with `422`.
 pub fn obj_opt_str(v: std.json.Value, key: str) -> Option<str> fails { HubError } {
     match v.get_view(key) {
         .None => .None,
@@ -291,6 +157,7 @@ pub fn obj_opt_str(v: std.json.Value, key: str) -> Option<str> fails { HubError 
     }
 }
 
+/// Returns `v[key]` if present and an exact 64-bit integer.
 pub fn obj_i64(v: std.json.Value, key: str) -> Option<i64> {
     match v.get_view(key) {
         .Some(val) => val.as_i64(),
@@ -298,6 +165,7 @@ pub fn obj_i64(v: std.json.Value, key: str) -> Option<i64> {
     }
 }
 
+/// Returns `v[key]` if present and a JSON number.
 pub fn obj_f64(v: std.json.Value, key: str) -> Option<f64> {
     match v.get_view(key) {
         .Some(val) => val.as_f64(),
@@ -305,6 +173,7 @@ pub fn obj_f64(v: std.json.Value, key: str) -> Option<f64> {
     }
 }
 
+/// Returns `v[key]` if present and a JSON boolean.
 pub fn obj_bool(v: std.json.Value, key: str) -> Option<bool> {
     match v.get_view(key) {
         .Some(val) => val.as_bool(),
@@ -312,12 +181,12 @@ pub fn obj_bool(v: std.json.Value, key: str) -> Option<bool> {
     }
 }
 
+/// Returns deduplicated `(key, value)` pairs for a JSON object (last occurrence wins).
 pub fn obj_entries(v: std.json.Value) -> Vec<(str, std.json.Value)> {
     let out: Vec<(str, std.json.Value)> = []
     match v {
         .Object { keys, values } => {
             let n: u64 = std.num.min<u64>(keys.len(), values.len())
-            // Last key wins for duplicate keys
             let seen: Map<str, u64> = Map.new()
             for i in 0..n {
                 let k: str = keys.get(i).clone()
@@ -335,6 +204,7 @@ pub fn obj_entries(v: std.json.Value) -> Vec<(str, std.json.Value)> {
     out
 }
 
+/// Returns the deduplicated keys of a JSON object in appearance order.
 pub fn obj_keys(v: std.json.Value) -> Vec<str> {
     let out: Vec<str> = []
     for pair in obj_entries(v) {
@@ -343,6 +213,7 @@ pub fn obj_keys(v: std.json.Value) -> Vec<str> {
     out
 }
 
+/// Validates that `v` is a JSON object with exclusively string values and converts it to a `Map`.
 pub fn obj_str_map(v: std.json.Value) -> Map<str, str> fails { HubError } {
     let out: Map<str, str> = Map.new()
     if !v.is_object() {
@@ -357,6 +228,7 @@ pub fn obj_str_map(v: std.json.Value) -> Map<str, str> fails { HubError } {
     out
 }
 
+/// Returns owned elements of a JSON array, or an empty `Vec` for non-arrays.
 pub fn list_items(v: std.json.Value) -> Vec<std.json.Value> {
     let out: Vec<std.json.Value> = []
     match v {
@@ -370,6 +242,7 @@ pub fn list_items(v: std.json.Value) -> Vec<std.json.Value> {
     out
 }
 
+/// Reads an optional string-array field `key` from object `v`, failing `422` if non-array or non-string items.
 pub fn obj_str_vec(v: std.json.Value, key: str) -> Vec<str> fails { HubError } {
     let out: Vec<str> = []
     let .Some(arr) = obj_get(v, key) else { return out }
@@ -386,17 +259,16 @@ pub fn obj_str_vec(v: std.json.Value, key: str) -> Vec<str> fails { HubError } {
     out
 }
 
+/// Rejects any key in JSON object `v` that does not appear in `allowed`.
 pub fn obj_forbid_unknown(v: std.json.Value, allowed: [str]) fails { HubError } {
     if !v.is_object() {
         fail err_unprocessable("expected a JSON object")
     }
     for k in obj_keys(v) {
-        let ok: bool = false
-        for a in allowed {
-            if k == a {
-                ok = true
-                break
-            }
+        let ok = for a in allowed {
+            if k == a { break true }
+        } else {
+            false
         }
         if !ok {
             fail err_unprocessable("unexpected field '$k'")
@@ -404,6 +276,7 @@ pub fn obj_forbid_unknown(v: std.json.Value, allowed: [str]) fails { HubError } 
     }
 }
 
+/// Returns a copy of JSON object `obj` with `key` inserted or updated to `val`.
 pub fn obj_set(obj: std.json.Value, key: str, val: std.json.Value) -> std.json.Value {
     let b = std.json.object()
     let replaced: bool = false
@@ -421,6 +294,7 @@ pub fn obj_set(obj: std.json.Value, key: str, val: std.json.Value) -> std.json.V
     b.finish()
 }
 
+/// Returns a copy of JSON object `obj` with `key` removed if present.
 pub fn obj_remove(obj: std.json.Value, key: str) -> std.json.Value {
     let b = std.json.object()
     for pair in obj_entries(obj) {
@@ -431,6 +305,7 @@ pub fn obj_remove(obj: std.json.Value, key: str) -> std.json.Value {
     b.finish()
 }
 
+/// Deep structural JSON equality (distinguishing booleans from numbers, ignoring object key order).
 pub fn json_equal(a: std.json.Value, b: std.json.Value) -> bool {
     match a {
         .Null => b.is_null(),
@@ -477,6 +352,7 @@ pub fn json_equal(a: std.json.Value, b: std.json.Value) -> bool {
     }
 }
 
+/// Encodes `v` deterministically with lexicographically sorted object keys.
 pub fn encode_sorted_json(v: std.json.Value) -> str {
     let out = std.bytes.Bytes.new()
     write_sorted_json(v, mut out)
@@ -511,6 +387,7 @@ priv fn write_sorted_json(v: std.json.Value, mut out: std.bytes.Bytes) {
     }
 }
 
+/// Recursively verifies that `v` stays within [[MAX_JSON_DEPTH]] and contains only finite numbers.
 pub fn validate_json_depth(v: std.json.Value, depth: u64) fails { HubError } {
     if depth > MAX_JSON_DEPTH {
         fail err_diag(422, Diagnostic { category: "validation", message: "JSON nesting exceeds 64 levels." })
@@ -539,6 +416,8 @@ pub fn validate_json_depth(v: std.json.Value, depth: u64) fails { HubError } {
     }
 }
 
+/// Validates JSON nesting depth, finite numbers, and the [[MAX_ROW_BYTES]] serialized size cap,
+/// returning the encoded byte length on success.
 pub fn validate_json_budget(v: std.json.Value, category: str) -> u64 fails { HubError } {
     try {
         validate_json_depth(v, 0)?
@@ -555,172 +434,4 @@ pub fn validate_json_budget(v: std.json.Value, category: str) -> u64 fails { Hub
         })
     }
     encoded.len()
-}
-
-pub fn is_ascii_ident_start(c: u8) -> bool {
-    (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
-}
-
-pub fn is_ascii_ident_cont(c: u8) -> bool {
-    is_ascii_ident_start(c) || (c >= '0' && c <= '9')
-}
-
-pub fn validate_env_name(name: str) -> bool {
-    if name.len() == 0 { return false }
-    if !is_ascii_ident_start(name.byte(0)) { return false }
-    for i in 1..name.len() {
-        if !is_ascii_ident_cont(name.byte(i)) { return false }
-    }
-    true
-}
-
-pub fn validate_segment_key(key: str) fails { HubError } {
-    if !validate_env_name(key) {
-        fail err_unprocessable("invalid segment key: $key")
-    }
-    if key == "source_index" || key == "conversation" || key == "expected_output" || key == "extras" || key == "tools" {
-        fail err_unprocessable("invalid segment key: $key")
-    }
-}
-
-pub fn validate_http_url(raw: str) fails { HubError } {
-    let parsed: std.url.Url = try {
-        std.url.parse(raw)?
-    } catch {
-        std.Malformed { .. } => fail err_unprocessable("base URL must be an HTTP URL without credentials, query, or fragment"),
-    }
-    if (parsed.scheme != "http" && parsed.scheme != "https")
-        || parsed.host.len() == 0
-        || parsed.userinfo.len() > 0
-        || parsed.query.is_some()
-        || parsed.fragment.is_some()
-    {
-        fail err_unprocessable("base URL must be an HTTP URL without credentials, query, or fragment")
-    }
-}
-
-pub fn validate_origin(origin: str) -> bool {
-    if origin.len() == 0 || origin.contains("*") { return false }
-    for i in 0..origin.len() {
-        let c: u8 = origin.byte(i)
-        if c == ' ' || c == '\t' || c == '\r' || c == '\n' { return false }
-    }
-    let parsed: std.url.Url = try {
-        std.url.parse(origin)?
-    } catch {
-        std.Malformed { .. } => return false,
-    }
-    if (parsed.scheme != "http" && parsed.scheme != "https")
-        || parsed.host.len() == 0
-        || parsed.userinfo.len() > 0
-        || parsed.query.is_some()
-        || parsed.fragment.is_some()
-    {
-        return false
-    }
-    if parsed.path != "/" && parsed.path != "" { return false }
-    // Ensure original string had no trailing slash path either
-    let scheme_end: u64 = if parsed.scheme == "https" { 8 } else { 7 }
-    if origin.len() > scheme_end {
-        let rest: view str = origin[scheme_end..]
-        if rest.contains("/") { return false }
-    }
-    true
-}
-
-pub fn validate_hf_repo_id(repo_id: str) -> bool {
-    if repo_id.len() == 0 || repo_id.len() > 96 { return false }
-    if repo_id.starts_with(".") || repo_id.starts_with("-") || repo_id.ends_with(".") || repo_id.ends_with("-") {
-        return false
-    }
-    if repo_id.contains(":") || repo_id.contains("\\") || repo_id.contains("..") || repo_id.contains("--") {
-        return false
-    }
-    let parts = repo_id.split("/")
-    if parts.len() == 0 || parts.len() > 2 { return false }
-    for p in parts {
-        if p.len() == 0 { return false }
-        for i in 0..p.len() {
-            let c: u8 = p.byte(i)
-            let ok: bool = is_ascii_ident_cont(c) || c == '-' || c == '.'
-            if !ok { return false }
-        }
-    }
-    true
-}
-
-pub fn parse_query_pairs(raw: [u8]) -> Vec<(str, str)> {
-    let text: str = try {
-        std.bytes.to_str(raw)?
-    } catch {
-        std.Malformed { .. } => return [],
-    }
-    http.Form.parse(text)
-}
-
-pub fn query_get(pairs: [(str, str)], key: str) -> Option<str> {
-    http.Form.get_cloned(pairs, key)
-}
-
-pub fn query_all(pairs: [(str, str)], key: str) -> Vec<str> {
-    let out: Vec<str> = []
-    for p in pairs {
-        if p.0 == key {
-            out.push(p.1.clone())
-        }
-    }
-    out
-}
-
-pub fn query_i64(pairs: [(str, str)], key: str, default_val: i64, min_val: i64, max_val: i64) -> i64 fails { HubError } {
-    let .Some(raw) = query_get(pairs, key) else { return default_val }
-    let parsed: i64 = try {
-        std.num.parse_i64(raw)?
-    } catch {
-        _ => fail err_unprocessable("invalid integer query parameter '$key'"),
-    }
-    if parsed < min_val || parsed > max_val {
-        fail err_unprocessable("query parameter '$key' out of range")
-    }
-    parsed
-}
-
-pub fn query_bool(pairs: [(str, str)], key: str, default_val: bool) -> bool {
-    let .Some(raw) = query_get(pairs, key) else { return default_val }
-    let lo = ascii_lower(raw)
-    lo == "true" || lo == "1" || lo == "yes" || lo == "on"
-}
-
-pub fn decode_path_param(req: http.Request, idx: u64) -> str fails { HubError } {
-    let .Some(raw) = req.param(idx) else {
-        fail err_unprocessable("missing path parameter")
-    }
-    let out: str = ""
-    try {
-        std.url.decode_segment(raw, mut out)?
-    } catch {
-        std.Malformed { .. } => return raw,
-    }
-    out
-}
-
-pub fn sql_in_placeholders(count: u64) -> str {
-    let s: str = ""
-    for i in 0..count {
-        if i > 0 { s.push(",") }
-        s.push("?")
-    }
-    s
-}
-
-pub fn escape_sql_like(s: str) -> str {
-    let b = std.bytes.Bytes.with_capacity(s.len())
-    for i in 0..s.len() {
-        let c: u8 = s.byte(i)
-        if c == '\\' || c == '%' || c == '_' {
-            b.push_byte('\\')
-        }
-        b.push_byte(c)
-    }
-    b.to_str() ?? s.clone()
 }

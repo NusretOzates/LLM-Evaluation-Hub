@@ -1,0 +1,187 @@
+/// Startup recovery and background inference execution loop.
+namespace hub.inference
+
+/// Marks queued/running/canceling inference runs as interrupted or canceled on server startup.
+pub fn recover_interrupted_runs() needs { sql.Db, std.sys.Clock } fails { hub.util.HubError } {
+    let ts = hub.util.now_iso()
+    try {
+        let _ = sql.exec(
+            "UPDATE inference_runs SET state = CASE WHEN state = 'canceling' THEN 'canceled' ELSE 'interrupted' END, updated_at = ? WHERE state IN ('queued','running','canceling')",
+            [sql.text(ts)],
+        )?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+}
+
+/// Claims and executes at most one queued inference run under the shared model-endpoint
+/// admission lock. Returns `true` when a run was claimed.
+pub fn process_one_queued_run(
+    admission: Shared<Atomic<u64>>,
+    stop_flag: Shared<Atomic<u64>>,
+) -> bool needs { sql.Db, http.Client, std.sys.Clock, std.sys.Env } fails { hub.util.HubError } {
+    let next_opt: Option<RunSqlRow> = try {
+        sql.query_opt<RunSqlRow>(
+            "SELECT id, name, state, created_at, updated_at, spec, total, error FROM inference_runs WHERE state = 'queued' ORDER BY created_at LIMIT 1",
+            [],
+        )?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let .Some(run) = next_opt else { return false }
+    if !try_acquire_admission(admission) { return false }
+    defer release_admission(admission)
+
+    let ts = hub.util.now_iso()
+    let claimed: i64 = try {
+        sql.exec("UPDATE inference_runs SET state = 'running', updated_at = ? WHERE id = ? AND state = 'queued'", [sql.text(ts), sql.text(run.id)])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    if claimed == 0 { return true }
+
+    let exec_res: Result<(), hub.util.HubError> = try execute_run(run.id, run.spec, stop_flag)
+    match exec_res {
+        .Ok(_) => {},
+        .Err(err) => {
+            let ets = hub.util.now_iso()
+            try {
+                let _ = sql.exec(
+                    "UPDATE inference_runs SET state = CASE WHEN state = 'canceling' THEN 'canceled' ELSE 'interrupted' END, error = ?, updated_at = ? WHERE id = ? AND state IN ('running', 'canceling')",
+                    [sql.text(err.detail), sql.text(ets), sql.text(run.id)],
+                )?
+            } catch {
+                e => fail hub.util.err_sql(e),
+            }
+        },
+    }
+    let cts = hub.util.now_iso()
+    try {
+        let _ = sql.exec(
+            "UPDATE inference_runs SET state = 'canceled', updated_at = ? WHERE id = ? AND state = 'canceling'",
+            [sql.text(cts), sql.text(run.id)],
+        )?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    true
+}
+
+priv fn is_stopped(flag: Shared<Atomic<u64>>) -> bool {
+    Shared.with(flag) { a => a.load(std.sync.Ordering.Acquire) != 0 }
+}
+
+priv fn execute_run(
+    run_id: str,
+    spec_text: str,
+    stop_flag: Shared<Atomic<u64>>,
+) needs { sql.Db, http.Client, std.sys.Clock, std.sys.Env } fails { hub.util.HubError } {
+    let spec_j = hub.util.parse_json_str(spec_text)?
+    let .Some(prof_j) = hub.util.obj_get(spec_j, "profile") else {
+        fail hub.util.err_internal("missing frozen profile")
+    }
+    let profile = parse_profile(prof_j)?
+    let gen = match hub.util.obj_get(spec_j, "generation") {
+        .Some(gv) => if gv.is_null() { default_generation() } else { parse_generation(gv)? },
+        .None => default_generation(),
+    }
+    let rpm: i64 = hub.util.obj_i64(spec_j, "rpm") ?? 60
+    let timeout_secs: f64 = hub.util.obj_f64(spec_j, "timeout_seconds") ?? 120.0
+    let retries: i64 = hub.util.obj_i64(spec_j, "retries") ?? 2
+
+    let api_key: Option<str> = match profile.api_key_env {
+        .Some(env_name) => {
+            let v = std.sys.Env.var(env_name)
+            if v is .Some(k) && k.len() > 0 { .Some(k) }
+            else {
+                let ts = hub.util.now_iso()
+                try {
+                    let _ = sql.exec(
+                        "UPDATE inference_runs SET state = 'interrupted', error = 'configured API key environment variable is missing', updated_at = ? WHERE id = ?",
+                        [sql.text(ts), sql.text(run_id)],
+                    )?
+                } catch {
+                    e => fail hub.util.err_sql(e),
+                }
+                return
+            }
+        },
+        .None => .None,
+    }
+
+    let ds_rows: Vec<RunDatasetSqlRow> = try {
+        sql.query_as<RunDatasetSqlRow>(
+            "SELECT dataset_id, name, rows_kept, output_format, snapshot_format_version FROM inference_run_datasets WHERE run_id = ? ORDER BY dataset_id",
+            [sql.text(run_id)],
+        )?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let done_rows: Vec<ResultKeyRow> = try {
+        sql.query_as<ResultKeyRow>("SELECT dataset_id, ordinal FROM inference_results WHERE run_id = ?", [sql.text(run_id)])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let done: Set<str> = Set.new()
+    for dr in done_rows {
+        let _ = done.insert("${dr.dataset_id}:${dr.ordinal}")
+    }
+
+    let lim = ratelimit.Limiter.new(ratelimit.Config {
+        rate: ratelimit.Rate.per_minute(rpm.to_u64()),
+        burst: rpm.to_u64(),
+    })
+
+    for ds in ds_rows {
+        let out_fmt = parse_output_format(hub.util.parse_json_str(ds.output_format)?)?
+        let offset: i64 = 0
+        while offset < ds.rows_kept {
+            let batch = hub.catalog.load_dataset_rows(ds.dataset_id, offset, 50)?
+            if batch.len() == 0 { break }
+            for row in batch {
+                if is_stopped(stop_flag) {
+                    let ts = hub.util.now_iso()
+                    try {
+                        let _ = sql.exec("UPDATE inference_runs SET state = 'interrupted', updated_at = ? WHERE id = ? AND state = 'running'", [sql.text(ts), sql.text(run_id)])?
+                    } catch {
+                        e => fail hub.util.err_sql(e),
+                    }
+                    return
+                }
+                let st_opt: Option<str> = try {
+                    sql.scalar_opt<str>("SELECT state FROM inference_runs WHERE id = ?", [sql.text(run_id)])?
+                } catch {
+                    e => fail hub.util.err_sql(e),
+                }
+                if !(st_opt is .Some(st) && st == "running") {
+                    return
+                }
+                let key = "${ds.dataset_id}:${row.ordinal}"
+                if done.contains(key) { continue }
+                let req_body = compile_request(profile, gen, out_fmt, row.example)?
+                let (res, auth_failed) = send_chat_completion(
+                    profile, api_key, req_body, out_fmt, ds.dataset_id, row.ordinal, row.source_index, timeout_secs, retries, mut lim,
+                )
+                if auth_failed {
+                    fail hub.util.err_bad_gateway("endpoint authentication failed")
+                }
+                try {
+                    let _ = sql.exec(
+                        "INSERT OR IGNORE INTO inference_results VALUES (?, ?, ?, ?)",
+                        [sql.text(run_id), sql.text(ds.dataset_id), sql.int(row.ordinal), sql.text(res.to_json_value().encode())],
+                    )?
+                } catch {
+                    e => fail hub.util.err_sql(e),
+                }
+            }
+            offset += batch.len().to_i64()
+        }
+    }
+
+    let ts = hub.util.now_iso()
+    try {
+        let _ = sql.exec("UPDATE inference_runs SET state = 'completed', updated_at = ? WHERE id = ? AND state = 'running'", [sql.text(ts), sql.text(run_id)])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+}

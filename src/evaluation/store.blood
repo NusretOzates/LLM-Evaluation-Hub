@@ -1,0 +1,704 @@
+/// SQLite CRUD for evaluation definitions and runs, preflight checks, and method preview/test.
+namespace hub.evaluation
+
+/// Returns all saved evaluation definitions ordered by update time.
+pub fn list_definitions_json() -> std.json.Value needs { sql.Db } fails { hub.util.HubError } {
+    let rows: Vec<DefRowSql> = try {
+        sql.query_as<DefRowSql>("SELECT id, name, settings, created_at, updated_at FROM evaluation_definitions ORDER BY name", [])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let out: Vec<std.json.Value> = []
+    for r in rows {
+        let sj = hub.util.parse_json_str(r.settings)?
+        let item = hub.util.obj_set(sj, "id", hub.util.j_str(r.id))
+        item = hub.util.obj_set(item, "created_at", hub.util.j_str(r.created_at))
+        item = hub.util.obj_set(item, "updated_at", hub.util.j_str(r.updated_at))
+        out.push(item)
+    }
+    hub.util.j_list(out)
+}
+
+/// Fetches a saved evaluation definition by `identifier` or fails with `404`.
+pub fn get_definition_json(identifier: str) -> std.json.Value needs { sql.Db } fails { hub.util.HubError } {
+    let row_opt: Option<DefRowSql> = try {
+        sql.query_opt<DefRowSql>("SELECT id, name, settings, created_at, updated_at FROM evaluation_definitions WHERE id = ?", [sql.text(identifier)])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let .Some(r) = row_opt else { fail hub.util.err_not_found("definition not found") }
+    let sj = hub.util.parse_json_str(r.settings)?
+    let item = hub.util.obj_set(sj, "id", hub.util.j_str(r.id))
+    item = hub.util.obj_set(item, "created_at", hub.util.j_str(r.created_at))
+    hub.util.obj_set(item, "updated_at", hub.util.j_str(r.updated_at))
+}
+
+/// Creates or updates a saved evaluation definition after validating its method config and metrics.
+pub fn save_definition_json(body: std.json.Value, identifier_opt: Option<str>) -> std.json.Value needs { sql.Db, std.sys.Clock, std.sys.Random } fails { hub.util.HubError } {
+    let def = parse_definition(body)?
+    let _ = validate_method_config_shape(def.method_id, def.method_config)?
+    let id = match identifier_opt {
+        .Some(eid) => eid,
+        .None => hub.util.uuid_v4(),
+    }
+    let ts = hub.util.now_iso()
+    let def_json = def.to_json_value()
+    try {
+        let _ = sql.exec(
+            "INSERT INTO evaluation_definitions VALUES (?, ?, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET name = excluded.name, settings = excluded.settings, updated_at = excluded.updated_at",
+            [sql.text(id), sql.text(def.name), sql.text(def_json.encode()), sql.text(ts), sql.text(ts)],
+        )?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    hub.util.obj_set(def_json, "id", hub.util.j_str(id))
+}
+
+/// Deletes a saved evaluation definition by `identifier`.
+pub fn delete_definition(identifier: str) needs { sql.Db } fails { hub.util.HubError } {
+    let changed: i64 = try {
+        sql.exec("DELETE FROM evaluation_definitions WHERE id = ?", [sql.text(identifier)])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    if changed == 0 {
+        fail hub.util.err_not_found("definition not found")
+    }
+}
+
+// ============================================================================
+// Method Schema, Fields, Preview & Test Method
+// ============================================================================
+
+/// Resolves method config and returns its judgment JSON Schema for live UI validation.
+pub fn method_schema_json(body: std.json.Value) -> std.json.Value needs { sql.Db } fails { hub.util.HubError } {
+    let method_id = hub.util.obj_req_str(body, "method_id")?
+    let cfg = hub.util.obj_get(body, "method_config") ?? hub.util.j_empty_obj()
+    let resolved = resolve_method_config(method_id, cfg)?
+    method_result_schema(method_id, resolved)?
+}
+
+/// Scans selected source-run datasets to discover available `{{extras.*}}` and `{{segments.*}}` prompt fields.
+pub fn discover_prompt_fields_json(body: std.json.Value) -> std.json.Value needs { sql.Db } fails { hub.util.HubError } {
+    let source_run_id = hub.util.obj_req_str(body, "source_inference_run_id")?
+    let ds_ids = hub.util.obj_str_vec(body, "dataset_ids")?
+    if ds_ids.len() == 0 { fail hub.util.err_unprocessable("select at least one dataset") }
+    let fields: Set<str> = Set.new()
+    for base in ["conversation", "response.content", "response.parsed", "response.tool_calls", "processed_response", "expected_output"] {
+        let _ = fields.insert(base.clone())
+    }
+    let unique_ds: Set<str> = Set.new()
+    for did in ds_ids { let _ = unique_ds.insert(did.clone()) }
+    for did in unique_ds.items_view() {
+        let ds_opt: Option<SourceDsSql> = try {
+            sql.query_opt<SourceDsSql>(
+                "SELECT dataset_id, name, rows_kept, snapshot_format_version FROM inference_run_datasets WHERE run_id = ? AND dataset_id = ?",
+                [sql.text(source_run_id), sql.text(did)],
+            )?
+        } catch {
+            e => fail hub.util.err_sql(e),
+        }
+        let .Some(ds) = ds_opt else {
+            fail hub.util.err_unprocessable("selected dataset is not part of the source run")
+        }
+        let offset: i64 = 0
+        while offset < ds.rows_kept {
+            let rows = hub.catalog.load_dataset_rows(did, offset, 100)?
+            if rows.len() == 0 { break }
+            for r in rows {
+                for ek in hub.util.obj_keys(r.example.extras) {
+                    let _ = fields.insert("extras.$ek")
+                }
+                r.example.segments.for_each { sk, _ =>
+                    let _ = fields.insert("segments.$sk")
+                }
+            }
+            offset += rows.len().to_i64()
+        }
+    }
+    let sorted: Vec<str> = []
+    for f in fields.items_view() { sorted.push(f.clone()) }
+    sorted.sort()
+    hub.util.j_str_list(sorted)
+}
+
+priv struct PreparedTest {
+    method_id: str
+    resolved_config: std.json.Value
+    dataset_id: str
+    ordinal: i64
+    source_index: i64
+    example: hub.records.ProcessedExample
+    response: std.json.Value
+    candidate: std.json.Value
+}
+
+priv fn prepare_method_test(body: std.json.Value) -> PreparedTest needs { sql.Db } fails { hub.util.HubError } {
+    let source_run_id = hub.util.obj_req_str(body, "source_inference_run_id")?
+    let dataset_id = hub.util.obj_req_str(body, "dataset_id")?
+    let ordinal: i64 = hub.util.obj_i64(body, "ordinal") ?? 0
+    if ordinal < 0 { fail hub.util.err_unprocessable("ordinal must be >= 0") }
+    let method_id = hub.util.obj_req_str(body, "method_id")?
+    let cfg = hub.util.obj_get(body, "method_config") ?? hub.util.j_empty_obj()
+    let pre_src = hub.util.obj_opt_str(body, "preprocess_source")?
+
+    let resolved = resolve_method_config(method_id, cfg)?
+    let rows = hub.catalog.load_dataset_rows(dataset_id, ordinal, 1)?
+    if rows.len() == 0 { fail hub.util.err_unprocessable("selected example is unavailable") }
+    let row = rows[0].clone()
+    let res_opt: Option<PayloadOnlySql> = try {
+        sql.query_opt<PayloadOnlySql>(
+            "SELECT payload FROM inference_results WHERE run_id = ? AND dataset_id = ? AND ordinal = ?",
+            [sql.text(source_run_id), sql.text(dataset_id), sql.int(ordinal)],
+        )?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let .Some(res_row) = res_opt else { fail hub.util.err_unprocessable("source prediction is unavailable") }
+    let response = hub.util.parse_json_str(res_row.payload)?
+    let resp_status = hub.util.obj_str(response, "status") ?? ""
+    let resp_si = hub.util.obj_i64(response, "source_index") ?? -1
+    if resp_status != "ok" || resp_si != row.source_index {
+        fail hub.util.err_unprocessable("source prediction is unsuccessful or misaligned")
+    }
+    let candidate = preprocess_response(response, pre_src)?
+    PreparedTest {
+        method_id,
+        resolved_config: resolved,
+        dataset_id,
+        ordinal: row.ordinal,
+        source_index: row.source_index,
+        example: row.example,
+        response,
+        candidate,
+    }
+}
+
+priv fn build_judge_request(
+    resolved_config: std.json.Value,
+    example: hub.records.ProcessedExample,
+    response: std.json.Value,
+    candidate: std.json.Value,
+) -> (std.json.Value, hub.inference.OutputFormat, hub.inference.ConnectionProfile) fails { hub.util.HubError } {
+    let prompt_tmpl = hub.util.obj_str(resolved_config, "prompt") ?? DEFAULT_JUDGE_PROMPT
+    let (vals, allowed) = prompt_values_for(example, response, candidate)
+    let rendered = render_prompt(prompt_tmpl, vals, allowed)?
+    let msg = std.json.object()
+    msg.push("role", hub.util.j_str("user"))
+    msg.push("content", hub.util.j_str(rendered))
+    let judge_ex = hub.records.ProcessedExample {
+        conversation: [msg.finish()],
+        expected_output: .None,
+        tools: [],
+        extras: hub.util.j_empty_obj(),
+        segments: Map.new(),
+    }
+    let schema = hub.util.obj_get(resolved_config, "schema") ?? default_judge_schema()
+    let out_fmt = hub.inference.OutputFormat { kind: "json_schema", schema: .Some(schema), strict: true }
+    let .Some(prof_v) = hub.util.obj_get(resolved_config, "profile") else {
+        fail hub.util.err_unprocessable("judge profile is missing")
+    }
+    let profile = hub.inference.parse_profile(prof_v)?
+    let gen = hub.inference.parse_generation(hub.util.obj_get(resolved_config, "generation") ?? hub.util.j_empty_obj())?
+    let req = hub.inference.compile_request(profile, gen, out_fmt, judge_ex)?
+    (req, out_fmt, profile)
+}
+
+/// Builds a dry-run preview of response preprocessing and (for `llm_judge`) the compiled judge request.
+pub fn preview_method_json(body: std.json.Value) -> std.json.Value needs { sql.Db } fails { hub.util.HubError } {
+    let prep = prepare_method_test(body)?
+    let o = std.json.object()
+    o.push("processed_response", prep.candidate)
+    o.push("example", prep.example.to_json_value())
+    o.push("response", prep.response)
+    if prep.method_id == "llm_judge" {
+        let (req_body, _, _) = build_judge_request(prep.resolved_config, prep.example, prep.response, prep.candidate)?
+        o.push("request", req_body)
+        if hub.util.obj_get(req_body, "messages") is .Some(mv) {
+            let msgs = hub.util.list_items(mv)
+            if msgs.len() > 0 {
+                if hub.util.obj_str(msgs[0], "content") is .Some(c) {
+                    o.push("rendered_prompt", hub.util.j_str(c))
+                }
+            }
+        }
+    }
+    o.push("result_schema", method_result_schema(prep.method_id, prep.resolved_config)?)
+    o.finish()
+}
+
+/// Executes a single-row live evaluation method test (`exact_match` or `llm_judge`) against a source run row.
+pub fn test_method_json(
+    body: std.json.Value,
+    admission: Shared<Atomic<u64>>,
+) -> std.json.Value needs { sql.Db, http.Client, std.sys.Clock, std.sys.Env } fails { hub.util.HubError } {
+    let prep = prepare_method_test(body)?
+    let needs_endpoint = method_resource(prep.method_id) == "model_endpoint"
+    let acquired: bool = false
+    if needs_endpoint {
+        acquired = hub.inference.try_acquire_admission(admission)
+        if !acquired {
+            fail hub.util.err_conflict("model endpoint is busy")
+        }
+    }
+    defer {
+        if acquired { hub.inference.release_admission(admission) }
+    }
+
+    if prep.method_id == "exact_match" {
+        let .Some(expected) = prep.example.expected_output else {
+            fail hub.util.err_unprocessable("expected output is missing")
+        }
+        let matches = hub.util.json_equal(prep.candidate, expected)
+        let ro = std.json.object()
+        ro.push("matches", hub.util.j_bool(matches))
+        let o = std.json.object()
+        o.push("processed_response", prep.candidate)
+        o.push("result", ro.finish())
+        o.push("evidence", hub.util.j_null())
+        o.push("elapsed_ms", hub.util.j_null())
+        o.push("attempts", hub.util.j_int(0))
+        o.push("usage", hub.util.j_empty_obj())
+        return o.finish()
+    }
+
+    // llm_judge
+    let (req_body, out_fmt, profile) = build_judge_request(prep.resolved_config, prep.example, prep.response, prep.candidate)?
+    let api_key: Option<str> = match profile.api_key_env {
+        .Some(env_name) => {
+            let v = std.sys.Env.var(env_name)
+            if v is .Some(k) && k.len() > 0 { .Some(k) }
+            else { fail hub.util.err_unprocessable("configured API key environment variable is missing") }
+        },
+        .None => .None,
+    }
+    let rpm: i64 = hub.util.obj_i64(prep.resolved_config, "rpm") ?? 60
+    let timeout_secs: f64 = hub.util.obj_f64(prep.resolved_config, "timeout_seconds") ?? 120.0
+    let retries: i64 = hub.util.obj_i64(prep.resolved_config, "retries") ?? 2
+    let lim = ratelimit.Limiter.new(ratelimit.Config {
+        rate: ratelimit.Rate.per_minute(rpm.to_u64()),
+        burst: rpm.to_u64(),
+    })
+    let (res, auth_failed) = hub.inference.send_chat_completion(
+        profile, api_key, req_body, out_fmt, prep.dataset_id, prep.ordinal, prep.source_index, timeout_secs, retries, mut lim,
+    )
+    if auth_failed {
+        fail hub.util.err_bad_gateway("endpoint authentication failed")
+    }
+    if res.status != "ok" || !(res.parsed is .Some(pv) && pv.is_object()) {
+        let fo = std.json.object()
+        fo.push("status", hub.util.j_str("failed"))
+        let err_tail = res.error ?? ""
+        fo.push("error", hub.util.j_str("judge returned ${res.status}: $err_tail"))
+        fo.push("evidence", hub.util.j_opt_val(res.raw_response))
+        fo.push("elapsed_ms", hub.util.j_opt_f64(res.latency_ms))
+        fo.push("attempts", hub.util.j_int(res.attempts))
+        fo.push("usage", hub.util.j_opt_val(res.usage))
+        return fo.finish()
+    }
+    let parsed_j = res.parsed ?? hub.util.j_empty_obj()
+    let o = std.json.object()
+    o.push("processed_response", prep.candidate)
+    o.push("result", parsed_j)
+    o.push("evidence", hub.util.j_opt_val(res.raw_response))
+    o.push("elapsed_ms", hub.util.j_opt_f64(res.latency_ms))
+    o.push("attempts", hub.util.j_int(res.attempts))
+    o.push("usage", hub.util.j_opt_val(res.usage))
+    o.finish()
+}
+
+// ============================================================================
+// Evaluation Runs CRUD, Results, Summary, Input Detail
+// ============================================================================
+
+/// Preflights prompt fields and source inputs, freezes evaluation settings, and enqueues an evaluation run.
+pub fn create_evaluation_json(body: std.json.Value) -> std.json.Value needs { sql.Db, std.sys.Clock, std.sys.Random } fails { hub.util.HubError } {
+    let source_id = hub.util.obj_req_str(body, "source_inference_run_id")?
+    let ds_ids = hub.util.obj_str_vec(body, "dataset_ids")?
+    if ds_ids.len() == 0 { fail hub.util.err_unprocessable("select at least one dataset") }
+    let .Some(def_v) = hub.util.obj_get(body, "definition") else {
+        fail hub.util.err_unprocessable("definition is required")
+    }
+    let def = parse_definition(def_v)?
+    let resolved_cfg = resolve_method_config(def.method_id, def.method_config)?
+    let res_schema = method_result_schema(def.method_id, resolved_cfg)?
+    hub.jsonschema.check_schema(res_schema, false)?
+    if !(hub.util.obj_str(res_schema, "type") is .Some(st) && st == "object") {
+        fail hub.util.err_unprocessable("method result schema must have an object root")
+    }
+
+    let src_opt: Option<SourceRunSql> = try {
+        sql.query_opt<SourceRunSql>("SELECT state, name, spec FROM inference_runs WHERE id = ?", [sql.text(source_id)])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let .Some(src) = src_opt else { fail hub.util.err_not_found("source run not found") }
+    if src.state != "completed" && src.state != "canceled" && src.state != "interrupted" {
+        fail hub.util.err_unprocessable("source inference run must be terminal")
+    }
+    let src_spec = hub.util.parse_json_str(src.spec)?
+    let src_model: str = match hub.util.obj_get(src_spec, "profile") {
+        .Some(pv) => hub.util.obj_str(pv, "model") ?? "",
+        .None => "",
+    }
+
+    // Resolve unique sorted datasets
+    let ds_set: Set<str> = Set.new()
+    for d in ds_ids { let _ = ds_set.insert(d.clone()) }
+    let sorted_ids: Vec<str> = []
+    for d in ds_set.items_view() { sorted_ids.push(d.clone()) }
+    sorted_ids.sort()
+
+    let selected: Vec<(SourceDsSql, Vec<str>)> = []
+    let total: i64 = 0
+    for did in sorted_ids {
+        let sds_opt: Option<SourceDsSql> = try {
+            sql.query_opt<SourceDsSql>(
+                "SELECT d.dataset_id, d.name, d.rows_kept, d.snapshot_format_version FROM inference_run_datasets d JOIN datasets s ON s.id = d.dataset_id WHERE d.run_id = ? AND d.dataset_id = ? AND s.purge_pending = 0",
+                [sql.text(source_id), sql.text(did)],
+            )?
+        } catch {
+            e => fail hub.util.err_sql(e),
+        }
+        let .Some(sds) = sds_opt else { fail hub.util.err_unprocessable("selected source dataset is unavailable") }
+        let tags = hub.catalog.paths_for_dataset(did)?
+        total += sds.rows_kept
+        selected.push((sds, tags))
+    }
+
+    // Preflight llm_judge prompt fields across selected datasets
+    if def.method_id == "llm_judge" {
+        let allowed: Set<str> = Set.new()
+        for base in ["conversation", "response.content", "response.parsed", "response.tool_calls", "processed_response", "expected_output"] {
+            let _ = allowed.insert(base.clone())
+        }
+        for pair in selected {
+            let sds = pair.0
+            let offset: i64 = 0
+            while offset < sds.rows_kept {
+                let rows = hub.catalog.load_dataset_rows(sds.dataset_id, offset, 100)?
+                if rows.len() == 0 { break }
+                for r in rows {
+                    for ek in hub.util.obj_keys(r.example.extras) { let _ = allowed.insert("extras.$ek") }
+                    r.example.segments.for_each { sk, _ => let _ = allowed.insert("segments.$sk") }
+                }
+                offset += rows.len().to_i64()
+            }
+        }
+        let prompt_tmpl = hub.util.obj_str(resolved_cfg, "prompt") ?? DEFAULT_JUDGE_PROMPT
+        validate_prompt_fields(prompt_tmpl, allowed)?
+        for pair in selected {
+            let sds = pair.0
+            let offset: i64 = 0
+            while offset < sds.rows_kept {
+                let rows = hub.catalog.load_dataset_rows(sds.dataset_id, offset, 100)?
+                if rows.len() == 0 { break }
+                for r in rows {
+                    let saved_opt: Option<PayloadOnlySql> = try {
+                        sql.query_opt<PayloadOnlySql>(
+                            "SELECT payload FROM inference_results WHERE run_id = ? AND dataset_id = ? AND ordinal = ?",
+                            [sql.text(source_id), sql.text(sds.dataset_id), sql.int(r.ordinal)],
+                        )?
+                    } catch {
+                        e => fail hub.util.err_sql(e),
+                    }
+                    if saved_opt is .Some(sr) {
+                        let resp = hub.util.parse_json_str(sr.payload)?
+                        if hub.util.obj_str(resp, "status") is .Some(st) && st == "ok" {
+                            let (vals, _) = prompt_values_for(r.example, resp, hub.util.j_str("candidate"))
+                            try {
+                                let _ = render_prompt(prompt_tmpl, vals, allowed)?
+                            } catch {
+                                err => fail hub.util.err_unprocessable("${sds.name} row ${r.ordinal}: ${err.detail}"),
+                            }
+                        }
+                    }
+                }
+                offset += rows.len().to_i64()
+            }
+        }
+    }
+
+    let frozen = def.to_json_value()
+    frozen = hub.util.obj_set(frozen, "method_config", resolved_cfg)
+    frozen = hub.util.obj_set(frozen, "method_version", hub.util.j_int(1))
+    frozen = hub.util.obj_set(frozen, "result_schema", res_schema)
+
+    let run_id = hub.util.uuid_v4()
+    let ts = hub.util.now_iso()
+    try {
+        let _ = sql.exec(
+            "INSERT INTO evaluation_runs VALUES (?, ?, ?, ?, 'queued', ?, ?, ?, ?, NULL)",
+            [sql.text(run_id), sql.text(source_id), sql.text(src.name), sql.text(src_model), sql.text(frozen.encode()), sql.int(total), sql.text(ts), sql.text(ts)],
+        )?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    for pair in selected {
+        let sds = pair.0
+        let tags = pair.1
+        try {
+            let _ = sql.exec(
+                "INSERT INTO evaluation_run_datasets VALUES (?, ?, ?, ?, ?, ?)",
+                [sql.text(run_id), sql.text(sds.dataset_id), sql.text(sds.name), sql.int(sds.snapshot_format_version), sql.int(sds.rows_kept), sql.text(hub.util.j_str_list(tags).encode())],
+            )?
+        } catch {
+            e => fail hub.util.err_sql(e),
+        }
+        let offset: i64 = 0
+        while offset < sds.rows_kept {
+            let rows = hub.catalog.load_dataset_rows(sds.dataset_id, offset, 100)?
+            if rows.len() == 0 { break }
+            for r in rows {
+                let saved_opt: Option<PayloadOnlySql> = try {
+                    sql.query_opt<PayloadOnlySql>(
+                        "SELECT payload FROM inference_results WHERE run_id = ? AND dataset_id = ? AND ordinal = ?",
+                        [sql.text(source_id), sql.text(sds.dataset_id), sql.int(r.ordinal)],
+                    )?
+                } catch {
+                    e => fail hub.util.err_sql(e),
+                }
+                let present: i64 = 0
+                let src_st_val: sql.Val = sql.null()
+                if saved_opt is .Some(sr) {
+                    present = 1
+                    let pj = hub.util.parse_json_str(sr.payload)?
+                    let psi = hub.util.obj_i64(pj, "source_index") ?? -1
+                    if psi != r.source_index {
+                        fail hub.util.err_unprocessable("${sds.name} row ${r.ordinal}: source index mismatch")
+                    }
+                    if hub.util.obj_str(pj, "status") is .Some(st) {
+                        src_st_val = sql.text(st)
+                    }
+                }
+                let seg_o = std.json.object()
+                r.example.segments.for_each { k, v => seg_o.push(k, hub.util.j_str(v)) }
+                try {
+                    let _ = sql.exec(
+                        "INSERT INTO evaluation_inputs VALUES (?, ?, ?, ?, ?, ?, ?)",
+                        [sql.text(run_id), sql.text(sds.dataset_id), sql.int(r.ordinal), sql.int(r.source_index), sql.int(present), src_st_val, sql.text(seg_o.finish().encode())],
+                    )?
+                } catch {
+                    e => fail hub.util.err_sql(e),
+                }
+            }
+            offset += rows.len().to_i64()
+        }
+    }
+    get_evaluation_json(run_id)?
+}
+
+/// Returns an evaluation run with datasets, segment keys, and aggregated headline scores.
+pub fn get_evaluation_json(run_id: str) -> std.json.Value needs { sql.Db } fails { hub.util.HubError } {
+    let row_opt: Option<EvalRunSql> = try {
+        sql.query_opt<EvalRunSql>(
+            "SELECT id, source_inference_run_id, source_run_name, source_model, state, settings, total, created_at, updated_at, error FROM evaluation_runs WHERE id = ?",
+            [sql.text(run_id)],
+        )?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let .Some(row) = row_opt else { fail hub.util.err_not_found("evaluation not found") }
+    let completed: i64 = try {
+        sql.scalar<i64>("SELECT count(*) FROM evaluation_results WHERE run_id = ?", [sql.text(run_id)])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let settings = hub.util.parse_json_str(row.settings)?
+    let method_id = hub.util.obj_str(settings, "method_id") ?? ""
+
+    let ds_rows: Vec<EvalDatasetSql> = try {
+        sql.query_as<EvalDatasetSql>(
+            "SELECT run_id, dataset_id, name, snapshot_format_version, rows_kept, tags FROM evaluation_run_datasets WHERE run_id = ? ORDER BY name",
+            [sql.text(run_id)],
+        )?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let ds_arr: Vec<std.json.Value> = []
+    for d in ds_rows {
+        let dj = std.json.object()
+        dj.push("run_id", hub.util.j_str(d.run_id))
+        dj.push("dataset_id", hub.util.j_str(d.dataset_id))
+        dj.push("name", hub.util.j_str(d.name))
+        dj.push("snapshot_format_version", hub.util.j_int(d.snapshot_format_version))
+        dj.push("rows_kept", hub.util.j_int(d.rows_kept))
+        dj.push("tags", hub.util.parse_json_str(d.tags)?)
+        ds_arr.push(dj.finish())
+    }
+
+    // Collect distinct segment keys
+    let seg_rows: Vec<SegmentsOnlySql> = try {
+        sql.query_as<SegmentsOnlySql>("SELECT segments FROM evaluation_inputs WHERE run_id = ?", [sql.text(run_id)])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let seg_set: Set<str> = Set.new()
+    for sr in seg_rows {
+        let sj = hub.util.parse_json_str(sr.segments)?
+        for k in hub.util.obj_keys(sj) { let _ = seg_set.insert(k.clone()) }
+    }
+    let seg_keys: Vec<str> = []
+    for k in seg_set.items_view() { seg_keys.push(k.clone()) }
+    seg_keys.sort()
+
+    // Compute headline
+    let status_rows: Vec<EvalStatusScoreSql> = try {
+        sql.query_as<EvalStatusScoreSql>(
+            "SELECT r.status AS status, r.scores AS scores FROM evaluation_inputs i LEFT JOIN evaluation_results r ON r.run_id = i.run_id AND r.dataset_id = i.dataset_id AND r.ordinal = i.ordinal WHERE i.run_id = ?",
+            [sql.text(run_id)],
+        )?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let selected_cnt: i64 = 0
+    let scored_cnt: i64 = 0
+    let pending_cnt: i64 = 0
+    let failed_cnt: i64 = 0
+    let inelig_cnt: i64 = 0
+    let sums: Map<str, f64> = Map.new()
+    for r in status_rows {
+        selected_cnt += 1
+        let st = r.status ?? "pending"
+        if st == "scored" {
+            scored_cnt += 1
+            if r.scores is .Some(ss) {
+                let sj = hub.util.parse_json_str(ss)?
+                for pair in hub.util.obj_entries(sj) {
+                    if pair.1.as_f64() is .Some(fv) {
+                        let prev = sums.lookup(pair.0) ?? 0.0
+                        sums.insert(pair.0.clone(), prev + fv)
+                    }
+                }
+            }
+        } else if st == "failed" {
+            failed_cnt += 1
+        } else if st == "source_ineligible" {
+            inelig_cnt += 1
+        } else {
+            pending_cnt += 1
+        }
+    }
+    let denom = if selected_cnt > 0 { selected_cnt } else { row.total }
+    let coverage: f64 = if denom > 0 { scored_cnt.to_f64() / denom.to_f64() } else { 0.0 }
+    let means_o = std.json.object()
+    if hub.util.obj_get(settings, "metrics") is .Some(mv) {
+        for m in hub.util.list_items(mv) {
+            if hub.util.obj_str(m, "name") is .Some(mn) {
+                if scored_cnt > 0 {
+                    let s = sums.lookup(mn) ?? 0.0
+                    means_o.push(mn, hub.util.j_f64(s / scored_cnt.to_f64()))
+                } else {
+                    means_o.push(mn, hub.util.j_null())
+                }
+            }
+        }
+    }
+    let headline = std.json.object()
+    headline.push("selected", hub.util.j_int(denom))
+    headline.push("scored", hub.util.j_int(scored_cnt))
+    headline.push("pending", hub.util.j_int(pending_cnt))
+    headline.push("failed", hub.util.j_int(failed_cnt))
+    headline.push("source_ineligible", hub.util.j_int(inelig_cnt))
+    headline.push("coverage", hub.util.j_f64(coverage))
+    headline.push("means", means_o.finish())
+
+    let o = std.json.object()
+    o.push("id", hub.util.j_str(row.id))
+    o.push("source_inference_run_id", hub.util.j_str(row.source_inference_run_id))
+    o.push("source_run_name", hub.util.j_str(row.source_run_name))
+    o.push("source_model", hub.util.j_str(row.source_model))
+    o.push("state", hub.util.j_str(row.state))
+    o.push("settings", settings)
+    o.push("total", hub.util.j_int(row.total))
+    o.push("completed", hub.util.j_int(completed))
+    o.push("created_at", hub.util.j_str(row.created_at))
+    o.push("updated_at", hub.util.j_str(row.updated_at))
+    o.push("error", hub.util.j_opt_str(row.error))
+    o.push("method_label", hub.util.j_str(method_label(method_id)))
+    o.push("datasets", hub.util.j_list(ds_arr))
+    o.push("segment_keys", hub.util.j_str_list(seg_keys))
+    o.push("headline", headline.finish())
+    o.finish()
+}
+
+/// Returns all evaluation runs ordered newest-first.
+pub fn list_evaluations_json() -> Vec<std.json.Value> needs { sql.Db } fails { hub.util.HubError } {
+    let ids: Vec<IdOnlySql> = try {
+        sql.query_as<IdOnlySql>("SELECT id FROM evaluation_runs ORDER BY created_at DESC", [])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let out: Vec<std.json.Value> = []
+    for row in ids {
+        out.push(get_evaluation_json(row.id)?)
+    }
+    out
+}
+
+/// Deletes an evaluation run along with its dataset scopes, inputs, and results.
+pub fn delete_evaluation(run_id: str) needs { sql.Db } fails { hub.util.HubError } {
+    let row_opt: Option<EvalRunSql> = try {
+        sql.query_opt<EvalRunSql>(
+            "SELECT id, source_inference_run_id, source_run_name, source_model, state, settings, total, created_at, updated_at, error FROM evaluation_runs WHERE id = ?",
+            [sql.text(run_id)],
+        )?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let .Some(row) = row_opt else { fail hub.util.err_not_found("evaluation not found") }
+    if row.state == "queued" || row.state == "running" || row.state == "canceling" {
+        fail hub.util.err_conflict("cancel the evaluation before deleting it")
+    }
+    try {
+        let _ = sql.exec("DELETE FROM evaluation_results WHERE run_id = ?", [sql.text(run_id)])?
+        let _ = sql.exec("DELETE FROM evaluation_inputs WHERE run_id = ?", [sql.text(run_id)])?
+        let _ = sql.exec("DELETE FROM evaluation_run_datasets WHERE run_id = ?", [sql.text(run_id)])?
+        let _ = sql.exec("DELETE FROM evaluation_runs WHERE id = ?", [sql.text(run_id)])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+}
+
+/// Cancels a queued evaluation immediately or marks a running evaluation as `canceling`.
+pub fn cancel_evaluation_json(run_id: str) -> std.json.Value needs { sql.Db, std.sys.Clock } fails { hub.util.HubError } {
+    let _ = get_evaluation_json(run_id)?
+    let ts = hub.util.now_iso()
+    try {
+        let _ = sql.exec(
+            "UPDATE evaluation_runs SET state = CASE WHEN state = 'running' THEN 'canceling' ELSE 'canceled' END, updated_at = ? WHERE id = ? AND state IN ('queued','running','interrupted')",
+            [sql.text(ts), sql.text(run_id)],
+        )?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    get_evaluation_json(run_id)?
+}
+
+/// Re-queues an interrupted or canceled evaluation so unscored rows continue.
+pub fn resume_evaluation_json(run_id: str) -> std.json.Value needs { sql.Db, std.sys.Clock } fails { hub.util.HubError } {
+    let run = get_evaluation_json(run_id)?
+    let src_id = hub.util.obj_str(run, "source_inference_run_id") ?? ""
+    let src_cnt: i64 = try {
+        sql.scalar<i64>("SELECT count(*) FROM inference_runs WHERE id = ?", [sql.text(src_id)])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    if src_cnt == 0 {
+        fail hub.util.err_conflict("source inference run is unavailable")
+    }
+    let ts = hub.util.now_iso()
+    let changed: i64 = try {
+        sql.exec(
+            "UPDATE evaluation_runs SET state = 'queued', error = NULL, updated_at = ? WHERE id = ? AND state = 'interrupted'",
+            [sql.text(ts), sql.text(run_id)],
+        )?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    if changed == 0 {
+        fail hub.util.err_conflict("only interrupted evaluations can resume")
+    }
+    get_evaluation_json(run_id)?
+}
+

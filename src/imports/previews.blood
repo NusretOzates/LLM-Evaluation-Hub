@@ -1,0 +1,311 @@
+/// Transient source sample caching and sandboxed processor preview execution.
+namespace hub.imports
+
+
+/// In-memory cached source sample held transiently for interactive processor previews.
+pub struct CachedSample {
+    pub id: str
+    pub source: SourceSpec
+    pub resolved_sha: str
+    pub row_limit: i64
+    pub rows: Vec<std.json.Value>
+    pub columns: std.json.Value
+    pub expires_at: str
+}
+
+/// Bounded FIFO cache (up to 10 entries) storing recent [[CachedSample]] snapshots.
+pub struct SampleCache {
+    pub order: Vec<str>
+    pub items: Map<str, CachedSample>
+}
+
+/// Creates an empty [[SampleCache]].
+pub fn SampleCache.new() -> SampleCache {
+    SampleCache { order: [], items: Map.new() }
+}
+
+/// Returns available import source kinds and server-enforced row/byte limits.
+pub fn sources_view_json() -> std.json.Value {
+    let sc = std.json.object()
+    sc.push("kind", hub.util.j_str("hf_dataset"))
+    sc.push("label", hub.util.j_str("Hugging Face"))
+    let lim = std.json.object()
+    lim.push("max_rows", hub.util.j_int(MAX_ROWS))
+    lim.push("sample_rows", hub.util.j_int(SAMPLE_ROWS))
+    lim.push("max_source_bytes", hub.util.j_u64(hub.util.MAX_SOURCE_BYTES))
+    let o = std.json.object()
+    o.push("sources", hub.util.j_list([sc.finish()]))
+    o.push("limits", lim.finish())
+    o.finish()
+}
+
+/// Resolves source coordinates, fetches up to [[SAMPLE_ROWS]] rows, infers column types, and caches the sample.
+pub fn create_sample(
+    cache: Shared<Mutex<SampleCache>>,
+    body: std.json.Value,
+) -> std.json.Value needs { SourceAdapter, std.sys.Clock, std.sys.Random } fails { hub.util.HubError } {
+    if !body.is_object() {
+        fail hub.util.err_diag(422, hub.util.Diagnostic { category: "validation", message: "Invalid sample request." })
+    }
+    let allowed: [str; 2] = ["source", "row_limit"]
+    hub.util.obj_forbid_unknown(body, allowed)?
+    let .Some(src_v) = hub.util.obj_get(body, "source") else {
+        fail hub.util.err_diag(422, hub.util.Diagnostic { category: "validation", message: "Missing source." })
+    }
+    let source = parse_source_spec(src_v)?
+    let row_limit: i64 = hub.util.obj_i64(body, "row_limit") ?? MAX_ROWS
+    if row_limit < 1 || row_limit > MAX_ROWS {
+        fail hub.util.err_diag(422, hub.util.Diagnostic { category: "validation", message: "row_limit out of range." })
+    }
+
+    let sha = SourceAdapter.resolve(source)?
+    let sample_limit = std.num.min<i64>(row_limit, SAMPLE_ROWS)
+    let raw_rows = SourceAdapter.fetch_rows(source, sha, sample_limit)?
+
+    let rows: Vec<std.json.Value> = []
+    let total_bytes: u64 = 0
+    let col_types: Map<str, Set<str>> = Map.new()
+    for r in raw_rows {
+        total_bytes += hub.util.validate_json_budget(r, "source")?
+        if total_bytes > MAX_SAMPLE_BYTES {
+            fail hub.util.err_diag(422, hub.util.Diagnostic { category: "resource_limit", message: "Source sample exceeds its 10 MiB limit." })
+        }
+        for pair in hub.util.obj_entries(r) {
+            let tname = json_type_label(pair.1)
+            let tset = col_types.lookup(pair.0) ?? Set.new()
+            let _ = tset.insert(tname)
+            col_types.insert(pair.0.clone(), move tset)
+        }
+        rows.push(r.clone())
+    }
+
+    let col_names: Vec<str> = []
+    col_types.for_each { k, _ => col_names.push(k.clone()) }
+    col_names.sort()
+    let cols_arr: Vec<std.json.Value> = []
+    for cn in col_names {
+        let tlist: Vec<str> = []
+        if col_types.lookup(cn) is .Some(ts) {
+            for t in ts.items_view() { tlist.push(t.clone()) }
+        }
+        tlist.sort()
+        let co = std.json.object()
+        co.push("name", hub.util.j_str(cn))
+        co.push("types", hub.util.j_str_list(tlist))
+        cols_arr.push(co.finish())
+    }
+    let columns_v = hub.util.j_list(cols_arr)
+    let sample_id = hub.util.uuid_v4()
+    let expires_at = hub.util.future_iso(3600)
+
+    let entry = CachedSample {
+        id: sample_id.clone(),
+        source: source.clone(),
+        resolved_sha: sha.clone(),
+        row_limit,
+        rows: rows.clone(),
+        columns: columns_v.clone(),
+        expires_at: expires_at.clone(),
+    }
+    Shared.with_mutex(cache) { mut c =>
+        c.items.insert(sample_id.clone(), entry.clone())
+        c.order.push(sample_id.clone())
+        while c.order.len() > 10 {
+            let old = c.order[0].clone()
+            let next_order: Vec<str> = []
+            for idx in 1..c.order.len() { next_order.push(c.order[idx].clone()) }
+            c.order = next_order
+            let _ = c.items.remove(old)
+        }
+    }
+
+    let o = std.json.object()
+    o.push("id", hub.util.j_str(sample_id))
+    o.push("source", source.to_json_value())
+    o.push("resolved_sha", hub.util.j_str(sha))
+    o.push("row_limit", hub.util.j_int(row_limit))
+    o.push("rows", hub.util.j_list(rows))
+    o.push("columns", columns_v)
+    o.push("expires_at", hub.util.j_str(expires_at))
+    o.finish()
+}
+
+priv fn json_type_label(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { .. } => "bool",
+        .Number { .. } => if v.as_i64().is_some() { "int" } else { "float" },
+        .Str { .. } => "str",
+        .List { .. } => "list",
+        .Object { .. } => "dict",
+    }
+}
+
+/// Executes user `process(row)` source code over a cached sample and stores a preview snapshot if valid.
+pub fn run_preview(
+    cache: Shared<Mutex<SampleCache>>,
+    body: std.json.Value,
+) -> std.json.Value needs { sql.Db, std.sys.Clock, std.sys.Random } fails { hub.util.HubError } {
+    if !body.is_object() {
+        fail hub.util.err_diag(422, hub.util.Diagnostic { category: "validation", message: "Invalid preview request." })
+    }
+    let allowed: [str; 2] = ["sample_id", "source_code"]
+    hub.util.obj_forbid_unknown(body, allowed)?
+    let sample_id = hub.util.obj_req_str(body, "sample_id")?
+    let source_code = hub.util.obj_req_str(body, "source_code")?
+    if source_code.len() == 0 || source_code.len() > hub.util.MAX_SOURCE_BYTES {
+        fail hub.util.err_diag(422, hub.util.Diagnostic { category: "resource_limit", message: "Processor source exceeds 64 KiB." })
+    }
+
+    let sample_opt: Option<CachedSample> = Shared.with_mutex(cache) { c => c.items.lookup(sample_id) }
+    let .Some(sample) = sample_opt else {
+        fail hub.util.err_diag(404, hub.util.Diagnostic { category: "not_found", message: "Source sample not found." })
+    }
+    if hub.util.is_expired(sample.expires_at) {
+        fail hub.util.err_diag(410, hub.util.Diagnostic { category: "expired", message: "Source sample expired." })
+    }
+
+    let source_hash = hub.util.sha256_hex(source_code)
+    let results: Vec<std.json.Value> = []
+    let kept: i64 = 0
+    let dropped: i64 = 0
+    let failed_any: bool = false
+    let inferred_keys: Option<Vec<str>> = .None
+
+    for idx in 0..sample.rows.len() {
+        let row = sample.rows[idx].clone()
+        let run_res: Result<std.json.Value, hub.util.HubError> = try hub.pyeval.run_entrypoint(source_code, "process", row)
+        match run_res {
+            .Err(err) => {
+                failed_any = true
+                let diag = diag_from_err(err, .Some(idx.to_i64()))
+                let ro = std.json.object()
+                ro.push("source_index", hub.util.j_u64(idx))
+                ro.push("status", hub.util.j_str("failed"))
+                ro.push("example", hub.util.j_null())
+                ro.push("error", diag)
+                results.push(ro.finish())
+            },
+            .Ok(out_val) => {
+                if out_val.is_null() {
+                    dropped += 1
+                    let ro = std.json.object()
+                    ro.push("source_index", hub.util.j_u64(idx))
+                    ro.push("status", hub.util.j_str("skipped"))
+                    ro.push("example", hub.util.j_null())
+                    ro.push("error", hub.util.j_null())
+                    results.push(ro.finish())
+                } else {
+                    let ex_res = try validate_and_check_segments(out_val, mut inferred_keys)
+                    match ex_res {
+                        .Ok(ex) => {
+                            kept += 1
+                            let ro = std.json.object()
+                            ro.push("source_index", hub.util.j_u64(idx))
+                            ro.push("status", hub.util.j_str("kept"))
+                            ro.push("example", ex.to_json_value())
+                            ro.push("error", hub.util.j_null())
+                            results.push(ro.finish())
+                        },
+                        .Err(err) => {
+                            failed_any = true
+                            let diag = diag_from_err(err, .Some(idx.to_i64()))
+                            let ro = std.json.object()
+                            ro.push("source_index", hub.util.j_u64(idx))
+                            ro.push("status", hub.util.j_str("failed"))
+                            ro.push("example", hub.util.j_null())
+                            ro.push("error", diag)
+                            results.push(ro.finish())
+                        },
+                    }
+                }
+            },
+        }
+    }
+
+    let valid: bool = kept > 0 && !failed_any
+    let expires_at = hub.util.future_iso(3600)
+    let preview_id: Option<str> = if valid { .Some(hub.util.uuid_v4()) } else { .None }
+    let seg_keys = inferred_keys ?? []
+
+    if preview_id is .Some(pid) {
+        let spec_o = std.json.object()
+        spec_o.push("source", sample.source.to_json_value())
+        spec_o.push("row_limit", hub.util.j_int(sample.row_limit))
+        spec_o.push("resolved_sha", hub.util.j_str(sample.resolved_sha))
+        spec_o.push("source_code", hub.util.j_str(source_code))
+        spec_o.push("source_hash", hub.util.j_str(source_hash))
+        spec_o.push("segment_keys", hub.util.j_str_list(seg_keys))
+        spec_o.push("tags", hub.util.j_str_list([]))
+        spec_o.push("output_format", hub.inference.default_output_format().to_json_value())
+        spec_o.push("processor_contract_version", hub.util.j_str(PROCESSOR_CONTRACT_VERSION))
+        spec_o.push("runtime_policy_version", hub.util.j_str(RUNTIME_POLICY_VERSION))
+        spec_o.push("runtime_version", hub.util.j_str(hub.pyeval.RUNTIME_VERSION))
+        try {
+            let _ = sql.exec(
+                "INSERT INTO import_previews (id, spec, expires_at) VALUES (?, ?, ?)",
+                [sql.text(pid), sql.text(spec_o.finish().encode()), sql.text(expires_at)],
+            )?
+        } catch {
+            e => fail hub.util.err_sql(e),
+        }
+    }
+
+    let out = std.json.object()
+    out.push("id", hub.util.j_opt_str(preview_id))
+    out.push("sample_id", hub.util.j_str(sample.id))
+    out.push("resolved_sha", hub.util.j_str(sample.resolved_sha))
+    out.push("source_hash", hub.util.j_str(source_hash))
+    out.push("rows", hub.util.j_list(results))
+    out.push("rows_kept", hub.util.j_int(kept))
+    out.push("rows_dropped", hub.util.j_int(dropped))
+    out.push("valid", hub.util.j_bool(valid))
+    out.push("expires_at", hub.util.j_str(expires_at))
+    out.finish()
+}
+
+priv fn validate_and_check_segments(
+    out_val: std.json.Value,
+    mut inferred_keys: Option<Vec<str>>,
+) -> hub.records.ProcessedExample fails { hub.util.HubError } {
+    let ex = hub.records.validate_example(out_val)?
+    let _ = hub.util.validate_json_budget(ex.to_json_value(), "validation")?
+    match inferred_keys {
+        .None => {
+            let keys: Vec<str> = []
+            ex.segments.for_each { k, _ => keys.push(k.clone()) }
+            keys.sort()
+            let checked = hub.records.validate_segment_declaration(keys)?
+            inferred_keys = .Some(checked)
+        },
+        .Some(expected) => {
+            hub.records.require_segments(ex, expected)?
+        },
+    }
+    ex
+}
+
+priv fn diag_from_err(err: hub.util.HubError, source_index: Option<i64>) -> std.json.Value {
+    match err.detail_json {
+        .Some(dj) => {
+            if source_index is .Some(si) {
+                hub.util.obj_set(dj, "source_index", hub.util.j_int(si))
+            } else {
+                dj.clone()
+            }
+        },
+        .None => {
+            let d = hub.util.Diagnostic {
+                category: "validation",
+                message: err.detail.clone(),
+                source_index,
+            }
+            d.to_json_value()
+        },
+    }
+}
+
+// ============================================================================
+// Import Jobs Store & Submission
+// ============================================================================
+

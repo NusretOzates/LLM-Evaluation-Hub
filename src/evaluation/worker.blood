@@ -1,0 +1,321 @@
+/// Startup recovery and background evaluation execution (`exact_match` and `llm_judge`).
+namespace hub.evaluation
+
+/// Marks queued/running/canceling evaluations as interrupted or canceled on server startup.
+pub fn recover_interrupted_evaluations() needs { sql.Db, std.sys.Clock } fails { hub.util.HubError } {
+    let ts = hub.util.now_iso()
+    try {
+        let _ = sql.exec(
+            "UPDATE evaluation_runs SET state = CASE WHEN state = 'canceling' THEN 'canceled' ELSE 'interrupted' END, updated_at = ? WHERE state IN ('queued','running','canceling')",
+            [sql.text(ts)],
+        )?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+}
+
+/// Claims and executes at most one queued evaluation run (acquiring the shared endpoint
+/// admission lock when the method requires a model endpoint such as `llm_judge`).
+pub fn process_one_queued_evaluation(
+    admission: Shared<Atomic<u64>>,
+    stop_flag: Shared<Atomic<u64>>,
+) -> bool needs { sql.Db, http.Client, std.sys.Clock, std.sys.Env } fails { hub.util.HubError } {
+    let next_opt: Option<EvalRunSql> = try {
+        sql.query_opt<EvalRunSql>(
+            "SELECT id, source_inference_run_id, source_run_name, source_model, state, settings, total, created_at, updated_at, error FROM evaluation_runs WHERE state = 'queued' ORDER BY created_at LIMIT 1",
+            [],
+        )?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let .Some(run) = next_opt else { return false }
+    let settings = hub.util.parse_json_str(run.settings)?
+    let method_id = hub.util.obj_str(settings, "method_id") ?? ""
+    let needs_endpoint = method_resource(method_id) == "model_endpoint"
+    let admitted: bool = false
+    if needs_endpoint {
+        if !hub.inference.try_acquire_admission(admission) { return false }
+        admitted = true
+    }
+    defer {
+        if admitted { hub.inference.release_admission(admission) }
+    }
+
+    let ts = hub.util.now_iso()
+    let claimed: i64 = try {
+        sql.exec("UPDATE evaluation_runs SET state = 'running', updated_at = ? WHERE id = ? AND state = 'queued'", [sql.text(ts), sql.text(run.id)])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    if claimed == 0 { return true }
+
+    let res: Result<(), hub.util.HubError> = try execute_evaluation(run, settings, stop_flag)
+    if res is .Err(err) {
+        let ets = hub.util.now_iso()
+        try {
+            let _ = sql.exec(
+                "UPDATE evaluation_runs SET state = CASE WHEN state = 'canceling' THEN 'canceled' ELSE 'interrupted' END, error = ?, updated_at = ? WHERE id = ? AND state IN ('running', 'canceling')",
+                [sql.text(err.detail), sql.text(ets), sql.text(run.id)],
+            )?
+        } catch {
+            e => fail hub.util.err_sql(e),
+        }
+    }
+    let cts = hub.util.now_iso()
+    try {
+        let _ = sql.exec(
+            "UPDATE evaluation_runs SET state = 'canceled', updated_at = ? WHERE id = ? AND state = 'canceling'",
+            [sql.text(cts), sql.text(run.id)],
+        )?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    true
+}
+
+priv fn execute_evaluation(
+    run: EvalRunSql,
+    settings: std.json.Value,
+    stop_flag: Shared<Atomic<u64>>,
+) needs { sql.Db, http.Client, std.sys.Clock, std.sys.Env } fails { hub.util.HubError } {
+    let method_id = hub.util.obj_str(settings, "method_id") ?? ""
+    let method_config = hub.util.obj_get(settings, "method_config") ?? hub.util.j_empty_obj()
+    let pre_src = hub.util.obj_opt_str(settings, "preprocess_source")?
+    let scoring_src = hub.util.obj_str(settings, "scoring_source") ?? ""
+    let res_schema = hub.util.obj_get(settings, "result_schema") ?? exact_match_result_schema()
+    let metrics: Vec<Metric> = []
+    if hub.util.obj_get(settings, "metrics") is .Some(mv) {
+        for item in hub.util.list_items(mv) { metrics.push(parse_metric(item)?) }
+    }
+
+    let rpm: i64 = hub.util.obj_i64(method_config, "rpm") ?? 60
+    let timeout_secs: f64 = hub.util.obj_f64(method_config, "timeout_seconds") ?? 120.0
+    let retries: i64 = hub.util.obj_i64(method_config, "retries") ?? 2
+    let lim = ratelimit.Limiter.new(ratelimit.Config {
+        rate: ratelimit.Rate.per_minute(rpm.to_u64()),
+        burst: rpm.to_u64(),
+    })
+
+    let judge_api_key: Option<str> = .None
+    if method_id == "llm_judge" {
+        if hub.util.obj_get(method_config, "profile") is .Some(pv) {
+            let prof = hub.inference.parse_profile(pv)?
+            if prof.api_key_env is .Some(env_name) {
+                let v = std.sys.Env.var(env_name)
+                if v is .Some(k) && k.len() > 0 {
+                    judge_api_key = .Some(k)
+                } else {
+                    fail hub.util.err_unprocessable("configured API key environment variable is missing")
+                }
+            }
+        }
+    }
+
+    loop {
+        let stop_v: u64 = Shared.with(stop_flag) { a => a.load(std.sync.Ordering.Acquire) }
+        if stop_v != 0 {
+            let ts = hub.util.now_iso()
+            try {
+                let _ = sql.exec("UPDATE evaluation_runs SET state = 'interrupted', updated_at = ? WHERE id = ? AND state = 'running'", [sql.text(ts), sql.text(run.id)])?
+            } catch {
+                e => fail hub.util.err_sql(e),
+            }
+            return
+        }
+        let st_opt: Option<str> = try {
+            sql.scalar_opt<str>("SELECT state FROM evaluation_runs WHERE id = ?", [sql.text(run.id)])?
+        } catch {
+            e => fail hub.util.err_sql(e),
+        }
+        if !(st_opt is .Some(st) && st == "running") { return }
+
+        let pending: Vec<EvalInputSql> = try {
+            sql.query_as<EvalInputSql>(
+                "SELECT i.run_id, i.dataset_id, i.ordinal, i.source_index, i.source_result_present, i.source_status, i.segments FROM evaluation_inputs i LEFT JOIN evaluation_results r ON r.run_id = i.run_id AND r.dataset_id = i.dataset_id AND r.ordinal = i.ordinal WHERE i.run_id = ? AND r.run_id IS NULL ORDER BY i.dataset_id, i.ordinal LIMIT 20",
+                [sql.text(run.id)],
+            )?
+        } catch {
+            e => fail hub.util.err_sql(e),
+        }
+        if pending.len() == 0 { break }
+
+        for inp in pending {
+            let sv: u64 = Shared.with(stop_flag) { a => a.load(std.sync.Ordering.Acquire) }
+            if sv != 0 {
+                let ts = hub.util.now_iso()
+                try {
+                    let _ = sql.exec("UPDATE evaluation_runs SET state = 'interrupted', updated_at = ? WHERE id = ? AND state = 'running'", [sql.text(ts), sql.text(run.id)])?
+                } catch {
+                    e => fail hub.util.err_sql(e),
+                }
+                return
+            }
+            evaluate_single_row(
+                run.id,
+                run.source_inference_run_id,
+                method_id,
+                method_config,
+                pre_src,
+                scoring_src,
+                res_schema,
+                metrics,
+                judge_api_key,
+                timeout_secs,
+                retries,
+                mut lim,
+                inp,
+            )?
+        }
+    }
+
+    let ts = hub.util.now_iso()
+    try {
+        let _ = sql.exec("UPDATE evaluation_runs SET state = 'completed', updated_at = ? WHERE id = ? AND state = 'running'", [sql.text(ts), sql.text(run.id)])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+}
+
+priv fn evaluate_single_row(
+    run_id: str,
+    source_run_id: str,
+    method_id: str,
+    method_config: std.json.Value,
+    pre_src: Option<str>,
+    scoring_src: str,
+    res_schema: std.json.Value,
+    metrics: Vec<Metric>,
+    judge_api_key: Option<str>,
+    timeout_secs: f64,
+    retries: i64,
+    mut lim: ratelimit.Limiter,
+    inp: EvalInputSql,
+) needs { sql.Db, http.Client, std.sys.Clock } fails { hub.util.HubError } {
+    let status: str = "failed"
+    let stage: str = "source"
+    let judgment: Option<std.json.Value> = .None
+    let scores: Option<std.json.Value> = .None
+    let evidence: Option<std.json.Value> = .None
+    let error: Option<str> = .None
+    let elapsed_ms: Option<f64> = .None
+    let attempts: i64 = 0
+    let usage: Option<std.json.Value> = .None
+
+    let eligible: bool = inp.source_result_present != 0 && (inp.source_status is .Some(st) && st == "ok")
+    if !eligible {
+        status = "source_ineligible"
+        error = .Some("source prediction is unavailable or unsuccessful")
+    } else {
+        let rows_res = try hub.catalog.load_dataset_rows(inp.dataset_id, inp.ordinal, 1)
+        let src_res: Result<Option<PayloadOnlySql>, sql.Error> = try sql.query_opt<PayloadOnlySql>(
+            "SELECT payload FROM inference_results WHERE run_id = ? AND dataset_id = ? AND ordinal = ?",
+            [sql.text(source_run_id), sql.text(inp.dataset_id), sql.int(inp.ordinal)],
+        )
+        let ok_inputs: bool = false
+        let ex_opt: Option<hub.records.ProcessedExample> = .None
+        let resp_opt: Option<std.json.Value> = .None
+        if rows_res is .Ok(rlist) && rlist.len() > 0 && rlist[0].source_index == inp.source_index {
+            if src_res is .Ok(.Some(sr)) {
+                if (try hub.util.parse_json_str(sr.payload)) is .Ok(rj) {
+                    ex_opt = .Some(rlist[0].example.clone())
+                    resp_opt = .Some(rj)
+                    ok_inputs = true
+                }
+            }
+        }
+        if !ok_inputs {
+            error = .Some("source failed")
+        } else {
+            let ex = ex_opt ?? hub.records.ProcessedExample { conversation: [], expected_output: .None, tools: [], extras: hub.util.j_empty_obj(), segments: Map.new() }
+            let resp = resp_opt ?? hub.util.j_empty_obj()
+            if method_id == "exact_match" && ex.expected_output.is_none() {
+                status = "source_ineligible"
+                stage = "source"
+                error = .Some("expected output is missing")
+            } else {
+                stage = "preprocess"
+                let cand_res = try preprocess_response(resp, pre_src)
+                match cand_res {
+                    .Err(e) => { error = .Some("preprocess failed: ${e.detail}") },
+                    .Ok(candidate) => {
+                        stage = "method"
+                        let method_ok: bool = false
+                        if method_id == "exact_match" {
+                            let expected = ex.expected_output ?? hub.util.j_null()
+                            let m = hub.util.json_equal(candidate, expected)
+                            let mo = std.json.object()
+                            mo.push("matches", hub.util.j_bool(m))
+                            judgment = .Some(mo.finish())
+                            method_ok = true
+                        } else if method_id == "llm_judge" {
+                            let req_res = try build_judge_request(method_config, ex, resp, candidate)
+                            match req_res {
+                                .Err(e) => { error = .Some("method failed: ${e.detail}") },
+                                .Ok(tuple3) => {
+                                    let (req_body, out_fmt, profile) = tuple3
+                                    let (rr, auth_failed) = hub.inference.send_chat_completion(
+                                        profile, judge_api_key, req_body, out_fmt, inp.dataset_id, inp.ordinal, inp.source_index, timeout_secs, retries, mut lim,
+                                    )
+                                    if auth_failed {
+                                        fail hub.util.err_bad_gateway("endpoint authentication failed")
+                                    }
+                                    evidence = rr.raw_response
+                                    elapsed_ms = rr.latency_ms
+                                    attempts = rr.attempts
+                                    usage = rr.usage
+                                    if rr.status == "ok" && rr.parsed is .Some(pv) && pv.is_object() {
+                                        judgment = .Some(pv)
+                                        method_ok = true
+                                    } else {
+                                        let tail = rr.error ?? ""
+                                        error = .Some("judge returned ${rr.status}: $tail")
+                                    }
+                                },
+                            }
+                        }
+                        if method_ok {
+                            let jv = judgment.clone() ?? hub.util.j_empty_obj()
+                            let verrs = hub.jsonschema.validate(res_schema, jv)
+                            if verrs.len() > 0 {
+                                error = .Some("method result schema validation failed")
+                            } else {
+                                stage = "score"
+                                let sc_res = try run_score(jv, scoring_src, .Some(metrics.clone()))
+                                match sc_res {
+                                    .Err(e) => { error = .Some("score failed: ${e.detail}") },
+                                    .Ok(sc) => {
+                                        scores = .Some(sc)
+                                        status = "scored"
+                                        stage = "complete"
+                                    },
+                                }
+                            }
+                        }
+                    },
+                }
+            }
+        }
+    }
+
+    try {
+        let _ = sql.exec(
+            "INSERT OR IGNORE INTO evaluation_results VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            [
+                sql.text(run_id),
+                sql.text(inp.dataset_id),
+                sql.int(inp.ordinal),
+                sql.text(status),
+                sql.text(stage),
+                match judgment { .Some(v) => sql.text(v.encode()), .None => sql.null() },
+                match scores { .Some(v) => sql.text(v.encode()), .None => sql.null() },
+                match evidence { .Some(v) => sql.text(v.encode()), .None => sql.null() },
+                match error { .Some(s) => sql.text(s), .None => sql.null() },
+                match elapsed_ms { .Some(f) => sql.real(f), .None => sql.null() },
+                sql.int(attempts),
+                match usage { .Some(v) => sql.text(v.encode()), .None => sql.null() },
+            ],
+        )?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+}
