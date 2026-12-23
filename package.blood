@@ -7,6 +7,9 @@ Package {
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
         Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "ratelimit", source: .Blood }
+        Dep { name: "jsonschema", source: .Git { url: "https://github.com/NusretOzates/blood-jsonschema.git", tag: "v0.1.0" } }
+        Dep { name: "pyeval", source: .Git { url: "https://github.com/NusretOzates/blood-pyeval.git", tag: "v0.1.0" } }
+        Dep { name: "hf", source: .Git { url: "https://github.com/NusretOzates/blood-hf.git", tag: "v0.1.0" }, caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }

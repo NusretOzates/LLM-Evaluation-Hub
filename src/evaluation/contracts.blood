@@ -545,7 +545,7 @@ pub fn preprocess_response(response: std.json.Value, source_opt: Option<str>) ->
     visible.push("tool_calls", hub.util.obj_get(response, "tool_calls") ?? hub.util.j_null())
     let vis_val = visible.finish()
     if source_opt is .Some(src) && src.trim().len() > 0 {
-        return hub.pyeval.run_entrypoint(src, "preprocess", vis_val)?
+        return hub.util.run_py_entrypoint(src, "preprocess", vis_val)?
     }
     let .Some(cv) = hub.util.obj_get(response, "content") else {
         fail hub.util.err_unprocessable("response content is null; provide a preprocessor")
@@ -605,7 +605,7 @@ pub fn validate_scores(val: std.json.Value, metrics_opt: Option<Vec<Metric>>) ->
 
 /// Runs a sandboxed Python `score(result)` script and validates its numeric metric dictionary.
 pub fn run_score(result: std.json.Value, scoring_source: str, metrics_opt: Option<Vec<Metric>>) -> std.json.Value fails { hub.util.HubError } {
-    let raw = hub.pyeval.run_entrypoint(scoring_source, "score", result)?
+    let raw = hub.util.run_py_entrypoint(scoring_source, "score", result)?
     validate_scores(raw, metrics_opt)?
 }
 
@@ -614,8 +614,8 @@ pub fn test_scoring_json(body: std.json.Value) -> std.json.Value fails { hub.uti
     let .Some(result_v) = hub.util.obj_get(body, "result") else { fail hub.util.err_unprocessable("result is required") }
     let scoring_source = hub.util.obj_req_str(body, "scoring_source")?
     let .Some(schema_v) = hub.util.obj_get(body, "result_schema") else { fail hub.util.err_unprocessable("result_schema is required") }
-    hub.jsonschema.check_schema(schema_v, false)?
-    let errs = hub.jsonschema.validate(schema_v, result_v)
+    hub.util.check_json_schema(schema_v, false)?
+    let errs = jsonschema.validate(schema_v, result_v)
     if errs.len() > 0 {
         fail hub.util.err_unprocessable("result does not match the method schema")
     }

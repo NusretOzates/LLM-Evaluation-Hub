@@ -322,7 +322,7 @@ pub fn create_evaluation_json(body: std.json.Value) -> std.json.Value needs { sq
     let def = parse_definition(def_v)?
     let resolved_cfg = resolve_method_config(def.method_id, def.method_config)?
     let res_schema = method_result_schema(def.method_id, resolved_cfg)?
-    hub.jsonschema.check_schema(res_schema, false)?
+    hub.util.check_json_schema(res_schema, false)?
     if !(hub.util.obj_str(res_schema, "type") is .Some(st) && st == "object") {
         fail hub.util.err_unprocessable("method result schema must have an object root")
     }

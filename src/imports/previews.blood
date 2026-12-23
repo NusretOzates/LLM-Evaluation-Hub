@@ -174,7 +174,7 @@ pub fn run_preview(
 
     for idx in 0..sample.rows.len() {
         let row = sample.rows[idx].clone()
-        let run_res: Result<std.json.Value, hub.util.HubError> = try hub.pyeval.run_entrypoint(source_code, "process", row)
+        let run_res: Result<std.json.Value, hub.util.HubError> = try hub.util.run_py_entrypoint(source_code, "process", row)
         match run_res {
             .Err(err) => {
                 failed_any = true
@@ -240,7 +240,7 @@ pub fn run_preview(
         spec_o.push("output_format", hub.inference.default_output_format().to_json_value())
         spec_o.push("processor_contract_version", hub.util.j_str(PROCESSOR_CONTRACT_VERSION))
         spec_o.push("runtime_policy_version", hub.util.j_str(RUNTIME_POLICY_VERSION))
-        spec_o.push("runtime_version", hub.util.j_str(hub.pyeval.RUNTIME_VERSION))
+        spec_o.push("runtime_version", hub.util.j_str("blood-pyeval-${pyeval.VERSION}"))
         try {
             let _ = sql.exec(
                 "INSERT INTO import_previews (id, spec, expires_at) VALUES (?, ?, ?)",

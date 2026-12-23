@@ -81,3 +81,33 @@ pub fn err_sql(e: sql.Error) -> HubError {
     let _ = e
     HubError { status: 500, detail: "The catalog storage could not be read." }
 }
+
+/// Validates a Draft 2020-12 JSON Schema via `jsonschema.check_schema`, mapping failures to `422`.
+pub fn check_json_schema(schema: std.json.Value, strict: bool = false) fails { HubError } {
+    try {
+        jsonschema.check_schema(schema, strict)?
+    } catch {
+        jsonschema.SchemaError { message } => fail err_unprocessable(message),
+    }
+}
+
+/// Runs a sandboxed Python-subset entrypoint via `pyeval.run_entrypoint`, mapping failures to `422` diagnostics.
+pub fn run_py_entrypoint(
+    source_code: str,
+    entrypoint: str,
+    input: std.json.Value,
+) -> std.json.Value fails { HubError } {
+    try {
+        pyeval.run_entrypoint(source_code, entrypoint, input)?
+    } catch {
+        pyeval.EvalError { kind, message, line, column } => {
+            let category: str = match kind {
+                .Syntax => "syntax",
+                .Runtime => "runtime",
+                .ResourceLimit => "resource_limit",
+                .Validation => "validation",
+            }
+            fail err_diag(422, Diagnostic { category, message, line, column })
+        },
+    }
+}

@@ -182,28 +182,6 @@ pub fn validate_origin(origin: str) -> bool {
     true
 }
 
-/// Validates a Hugging Face dataset repository identifier (`owner/name` or `name`, max 96 chars).
-pub fn validate_hf_repo_id(repo_id: str) -> bool {
-    if repo_id.len() == 0 || repo_id.len() > 96 { return false }
-    if repo_id.starts_with(".") || repo_id.starts_with("-") || repo_id.ends_with(".") || repo_id.ends_with("-") {
-        return false
-    }
-    if repo_id.contains(":") || repo_id.contains("\\") || repo_id.contains("..") || repo_id.contains("--") {
-        return false
-    }
-    let parts = repo_id.split("/")
-    if parts.len() == 0 || parts.len() > 2 { return false }
-    for p in parts {
-        if p.len() == 0 { return false }
-        for i in 0..p.len() {
-            let c: u8 = p.byte(i)
-            let ok: bool = is_ascii_ident_cont(c) || c == '-' || c == '.'
-            if !ok { return false }
-        }
-    }
-    true
-}
-
 /// Parses raw URL query bytes into decoded `(key, value)` pairs.
 pub fn parse_query_pairs(raw: [u8]) -> Vec<(str, str)> {
     let text: str = try {

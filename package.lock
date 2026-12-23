@@ -10,6 +10,16 @@ Lock {
       caps: [.Clock, .Fs, .Stdio]
     }
     LockedDep {
+      name: "hf"
+      url: "https://github.com/NusretOzates/blood-hf.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "3a6700d3494242d161b99d96a7c26d18184c3f7e"
+      hash: "blake3:54c9cbf3ffa64135e7b0209f71891397b89a30c25a5282eff2895075ca10a9b9"
+      deps: ["http"]
+      caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler]
+    }
+    LockedDep {
       name: "http"
       url: "https://github.com/anomalyco/blood.git"
       version: "0.1.0"
@@ -19,6 +29,22 @@ Lock {
       path: "pkg/http"
       deps: ["schedule", "tls", "tls.io"]
       caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler]
+    }
+    LockedDep {
+      name: "jsonschema"
+      url: "https://github.com/NusretOzates/blood-jsonschema.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "aa63e78cde0ccc0e099fab5c1d71f5f6470bf9f7"
+      hash: "blake3:44d2ecf688ec35054e77ccf3590bde562a15178e38313856feec78c8cb691bbd"
+    }
+    LockedDep {
+      name: "pyeval"
+      url: "https://github.com/NusretOzates/blood-pyeval.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.1.0"
+      commit: "6de4f4f26ba1b1936af47435c21703c631c05f9e"
+      hash: "blake3:fe930115fdb4df50f35fe868b748b0434f62abc683a8673affabbb9296f1c6ac"
     }
     LockedDep {
       name: "ratelimit"

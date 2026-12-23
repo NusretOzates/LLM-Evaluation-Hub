@@ -46,7 +46,7 @@ pub fn parse_source_spec(v: std.json.Value) -> SourceSpec fails { hub.util.HubEr
         fail hub.util.err_diag(422, hub.util.Diagnostic { category: "validation", message: "Unsupported source kind." })
     }
     let repo_id = hub.util.obj_req_str(v, "repo_id")?
-    if !hub.util.validate_hf_repo_id(repo_id) {
+    if !hf.validate_repo_id(repo_id) {
         fail hub.util.err_diag(422, hub.util.Diagnostic { category: "source", message: "Use a Hugging Face dataset repository ID." })
     }
     let config = hub.util.obj_opt_str(v, "config")?
@@ -71,8 +71,8 @@ pub service SourceAdapter {
     fn fetch_rows(source: SourceSpec, resolved_sha: str, limit: i64) -> Vec<std.json.Value> fails { hub.util.HubError }
 }
 
-/// Live [[SourceAdapter]] querying Hugging Face Hub and `datasets-server.huggingface.co`.
-pub layer HuggingFaceSource: SourceAdapter needs { http.Client, std.sys.Env } {
+/// Live [[SourceAdapter]] backed by `hf.Hub.Live` (Hugging Face Hub & Datasets Server).
+pub layer HuggingFaceSource: SourceAdapter needs { http.Client, std.sys.Clock, std.sys.Env } {
     fn resolve(source: SourceSpec) -> str fails { hub.util.HubError } {
         hf_resolve(source)?
     }
@@ -188,100 +188,45 @@ priv fn synthetic_row(index: i64) -> std.json.Value {
     o.finish()
 }
 
-priv fn hf_get_json(url: str) -> std.json.Value needs { http.Client, std.sys.Env } fails { hub.util.HubError } {
-    let req = http.ClientRequest.get(url)
-        .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 20_000, total_ms: 30_000, idle_ms: 20_000 })
-        .with_max_response_bytes(16 * 1_048_576)
-    if std.sys.Env.var("HF_TOKEN") is .Some(tok) && tok.len() > 0 {
-        let ar = try req.clone().with_bearer(tok)
-        if ar is .Ok(authed) { req = authed }
-    }
-    let resp: http.ClientResponse = try {
-        http.Client.execute(req)?
-    } catch {
-        _ => fail hub.util.err_diag(422, hub.util.Diagnostic {
-            category: "source",
-            message: "Unable to contact Hugging Face Hub.",
-        }),
-    }
-    if resp.status < 200 || resp.status >= 300 {
-        fail hub.util.err_diag(422, hub.util.Diagnostic {
-            category: "source",
-            message: "Unable to resolve the Hugging Face dataset revision.",
-        })
-    }
-    let txt = try { std.bytes.to_str(resp.body.view_of())? } catch { _ => fail hub.util.err_diag(422, hub.util.Diagnostic { category: "source", message: "Invalid UTF-8 from Hugging Face." }) }
-    hub.util.parse_json_str(txt)?
+priv fn hf_err_to_hub(err: hf.HfError) -> hub.util.HubError {
+    hub.util.err_diag(422, hub.util.Diagnostic {
+        category: "source",
+        message: err.describe(),
+    })
 }
 
-priv fn hf_resolve(source: SourceSpec) -> str needs { http.Client, std.sys.Env } fails { hub.util.HubError } {
-    let rev_enc: str = ""
-    std.url.encode_component(mut rev_enc, source.revision)
-    let url = "https://huggingface.co/api/datasets/${source.repo_id}/revision/$rev_enc"
-    let info = hf_get_json(url)?
-    let .Some(sha) = hub.util.obj_str(info, "sha") else {
-        fail hub.util.err_diag(422, hub.util.Diagnostic {
-            category: "source",
-            message: "Unable to resolve the Hugging Face dataset revision.",
-        })
-    }
-    if sha.len() == 0 {
-        fail hub.util.err_diag(422, hub.util.Diagnostic {
-            category: "source",
-            message: "Unable to resolve the Hugging Face dataset revision.",
-        })
-    }
-    sha
-}
-
-priv fn hf_fetch_rows(source: SourceSpec, resolved_sha: str, limit: i64) -> Vec<std.json.Value> needs { http.Client, std.sys.Env } fails { hub.util.HubError } {
-    let _ = resolved_sha
-    let ds_enc: str = ""
-    std.url.encode_component(mut ds_enc, source.repo_id)
-    let config_name: str = match source.config {
-        .Some(c) => c,
-        .None => {
-            let splits_json = hf_get_json("https://datasets-server.huggingface.co/splits?dataset=$ds_enc")?
-            let resolved_cfg: str = "default"
-            if hub.util.obj_get(splits_json, "splits") is .Some(sv) {
-                for item in hub.util.list_items(sv) {
-                    if hub.util.obj_str(item, "split") is .Some(sp) && sp == source.split {
-                        if hub.util.obj_str(item, "config") is .Some(cn) {
-                            resolved_cfg = cn
-                            break
-                        }
-                    }
-                }
-            }
-            resolved_cfg
-        },
-    }
-    let cfg_enc: str = ""
-    std.url.encode_component(mut cfg_enc, config_name)
-    let split_enc: str = ""
-    std.url.encode_component(mut split_enc, source.split)
-
-    let rows: Vec<std.json.Value> = []
-    let offset: i64 = 0
-    while offset < limit {
-        let batch_len = std.num.min<i64>(100, limit - offset)
-        let url = "https://datasets-server.huggingface.co/rows?dataset=$ds_enc&config=$cfg_enc&split=$split_enc&offset=$offset&length=$batch_len"
-        let page = hf_get_json(url)?
-        let .Some(rows_v) = hub.util.obj_get(page, "rows") else { break }
-        let items = hub.util.list_items(rows_v)
-        if items.len() == 0 { break }
-        for item in items {
-            if hub.util.obj_get(item, "row") is .Some(rv) && rv.is_object() {
-                let _ = hub.util.validate_json_budget(rv, "source")?
-                rows.push(rv)
-            }
+priv fn hf_resolve(source: SourceSpec) -> str needs { http.Client, std.sys.Clock, std.sys.Env } fails { hub.util.HubError } {
+    let cfg = hf.ClientConfig.from_env()
+    provide { hf.Hub.Live(cfg) } {
+        try {
+            hf.Hub.resolve_revision(source.repo_id, source.revision)?
+        } catch {
+            err => fail hf_err_to_hub(err),
         }
-        offset += items.len().to_i64()
-        if items.len().to_i64() < batch_len { break }
     }
-    rows
 }
 
-// ============================================================================
-// Sample Cache & Preview
-// ============================================================================
+priv fn hf_fetch_rows(
+    source: SourceSpec,
+    resolved_sha: str,
+    limit: i64,
+) -> Vec<std.json.Value> needs { http.Client, std.sys.Clock, std.sys.Env } fails { hub.util.HubError } {
+    let cfg = hf.ClientConfig.from_env()
+    let query = hf.DatasetQuery {
+        repo_id: source.repo_id.clone(),
+        config: source.config.clone(),
+        split: source.split.clone(),
+        revision: resolved_sha.clone(),
+    }
+    let fetched = provide { hf.Hub.Live(cfg) } {
+        try {
+            hf.Hub.fetch_rows(query, limit)?
+        } catch {
+            err => fail hf_err_to_hub(err),
+        }
+    }
+    for row in fetched {
+        let _ = hub.util.validate_json_budget(row, "source")?
+    }
+    fetched
+}

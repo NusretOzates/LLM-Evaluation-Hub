@@ -37,26 +37,19 @@ src/
 ├── api.blood                   # hub.api: HubApp HTTP router (63 routes), CORS, JSON error contract
 ├── overview.blood              # hub.overview: dashboard counts, dataset activity, multi-run comparison
 ├── records.blood               # hub.records: ProcessedExample & conversation/tool validation
-├── jsonschema.blood            # hub.jsonschema: Draft 2020-12 schema checker & validator
 ├── db/                         # hub.db
 │   ├── actor.blood             # Single-owner Channel-backed SQLite actor (run_db_actor / DbClient)
 │   ├── schema.blood            # SQLite schema v8 DDL, initialization, starter-seed copy helper
 │   └── seed.blood              # Starter demo catalog (--write-seed) & Playwright E2E fixture (--e2e-seed)
 ├── util/                       # hub.util
-│   ├── errors.blood            # Diagnostic, HubError constructors, resource ceilings
+│   ├── errors.blood            # Diagnostic, HubError constructors, jsonschema/pyeval adapters, ceilings
 │   ├── json.blood              # JSON builders/accessors, deep equality, sorted encode, budgets
-│   └── web.blood               # UUIDv4, RFC 3339 timestamps, SHA-256, URL/HF validators, query helpers
-├── pyeval/                     # hub.pyeval (capability-free pure-Blood Python-subset sandbox)
-│   ├── lexer.blood             # Indentation-aware tokenizer
-│   ├── parser.blood            # Arena-indexed AST & recursive-descent parser
-│   ├── runtime.blood           # run_entrypoint, PyVal, JSON conversion, statement execution
-│   ├── eval.blood              # Expressions, f-strings, slicing, binary/comparison operators
-│   └── builtins.blood          # Call dispatch, string/list/dict methods, json module, builtins
+│   └── web.blood               # UUIDv4, RFC 3339 timestamps, SHA-256, URL validators, query helpers
 ├── catalog/                    # hub.catalog
 │   ├── tags.blood              # Tag forest CRUD, impact calculation, delete with promote_children
 │   └── datasets.blood          # Dataset CRUD, trash/restore/purge, pagination, registration
 ├── imports/                    # hub.imports
-│   ├── sources.blood           # SourceAdapter service, HuggingFaceSource, SyntheticE2eSource
+│   ├── sources.blood           # SourceAdapter service, HuggingFaceSource (via blood-hf), SyntheticE2eSource
 │   ├── previews.blood          # Transient SampleCache, sample creation, processor preview
 │   └── jobs.blood              # Idempotent job submission, cancel, recovery, background worker
 ├── inference/                  # hub.inference
@@ -72,6 +65,14 @@ src/
 └── hub_tests.blood             # Unit & integration tests (in-memory SQLite, http.Client.Stub, http.call)
 ```
 
+### Standalone Blood Libraries
+
+Three reusable pure-Blood components extracted from this project are published as standalone packages and consumed via `package.blood`:
+
+- [`NusretOzates/blood-jsonschema`](https://github.com/NusretOzates/blood-jsonschema) (`namespace jsonschema`, `caps: []`) — Draft 2020-12 JSON Schema meta-validator & instance validator with OpenAI-style strict mode.
+- [`NusretOzates/blood-pyeval`](https://github.com/NusretOzates/blood-pyeval) (`namespace pyeval`, `caps: []`) — Zero-capability sandboxed Python-subset evaluator for `process`, `preprocess`, and `score` scripts.
+- [`NusretOzates/blood-hf`](https://github.com/NusretOzates/blood-hf) (`namespace hf`) — Hugging Face Hub REST API & Datasets Server client with retry/backoff, split discovery, file listing, and raw blob downloads.
+
 ### Exploring the codebase with Blood CLI
 
 ```bash
@@ -83,8 +84,8 @@ blood show hub.db.run_db_actor       # Inspect the single-owner SQLite channel a
 ### Concurrency & Capability Design
 
 - **Single-owner SQLite actor (`hub.db.run_db_actor` / `hub.db.DbClient`)**: Because `bsqlite` holds an exclusive file-level writer lock per open database, one task owns `sql.sqlite.Open(catalog.sqlite)` and serves requests over a bounded `std.sync.Channel<DbReq>`, while the HTTP server and the 3 background workers (imports, inference, evaluation) share it via `DbClient(sink)`.
-- **Zero-capability script sandbox (`hub.pyeval`)**: User-supplied `process`, `preprocess`, and `score` Python scripts execute in pure Blood with no `needs { ... }` host capabilities, bounded by step count (`500_000`), call depth (`100`), and JSON size limits (`1 MiB`).
-- **Testable seams via `service` / `layer`**: `sql.Db`, `http.Client`, and `hub.imports.SourceAdapter` swap cleanly between live production layers and deterministic test layers (`sql.sqlite.Memory`, `http.Client.Stub`, `hub.imports.SyntheticE2eSource`).
+- **Zero-capability script sandbox (`blood-pyeval`)**: User-supplied `process`, `preprocess`, and `score` Python scripts execute in pure Blood with `caps: []`, bounded by step count (`500_000`), call depth (`100`), and JSON size limits (`1 MiB`).
+- **Testable seams via `service` / `layer`**: `sql.Db`, `http.Client`, `hf.Hub`, and `hub.imports.SourceAdapter` swap cleanly between live production layers and deterministic test layers (`sql.sqlite.Memory`, `http.Client.Stub`, `hub.imports.SyntheticE2eSource`).
 
 ## Run the API and workbench
 

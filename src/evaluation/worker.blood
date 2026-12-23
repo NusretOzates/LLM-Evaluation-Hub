@@ -275,7 +275,7 @@ priv fn evaluate_single_row(
                         }
                         if method_ok {
                             let jv = judgment.clone() ?? hub.util.j_empty_obj()
-                            let verrs = hub.jsonschema.validate(res_schema, jv)
+                            let verrs = jsonschema.validate(res_schema, jv)
                             if verrs.len() > 0 {
                                 error = .Some("method result schema validation failed")
                             } else {

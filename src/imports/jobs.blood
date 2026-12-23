@@ -305,7 +305,7 @@ priv fn execute_import_job(job: JobRowSql, stop_flag: Shared<Atomic<u64>>) needs
             fail hub.util.err_diag(422, hub.util.Diagnostic { category: "resource_limit", message: "Imported input exceeds 128 MiB." })
         }
         let out_val = try {
-            hub.pyeval.run_entrypoint(source_code, "process", row)?
+            hub.util.run_py_entrypoint(source_code, "process", row)?
         } catch {
             err => {
                 let d = diag_from_err(err, .Some(idx.to_i64()))

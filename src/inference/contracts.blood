@@ -304,7 +304,7 @@ pub fn validate_output_format(output: OutputFormat) fails { hub.util.HubError } 
     let .Some(schema) = output.schema else {
         fail hub.util.err_unprocessable("JSON Schema output requires an object-root schema")
     }
-    hub.jsonschema.check_schema(schema, output.strict)?
+    hub.util.check_json_schema(schema, output.strict)?
 }
 
 /// Validates and parses a JSON generation parameters object into a [[Generation]].

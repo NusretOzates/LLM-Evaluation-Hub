@@ -226,7 +226,7 @@ pub fn interpret_response(raw: std.json.Value, mut result: RowResult, output: Ou
                     }
                 } else if output.kind == "json_schema" {
                     if output.schema is .Some(sch) {
-                        let errs = hub.jsonschema.validate(sch, parsed)
+                        let errs = jsonschema.validate_messages(sch, parsed)
                         if errs.len() > 0 {
                             result.validation_errors = errs
                             result.status = "schema_mismatch"
