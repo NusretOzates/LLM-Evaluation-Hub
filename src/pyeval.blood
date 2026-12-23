@@ -1,0 +1,2579 @@
+namespace hub.pyeval
+
+pub const RUNTIME_VERSION: str = "blood-pyeval-1.0.0"
+priv const MAX_STEPS: u64 = 500_000
+priv const MAX_CALL_DEPTH: u64 = 100
+
+pub fn run_entrypoint(
+    source_code: str,
+    entrypoint: str,
+    input: std.json.Value,
+) -> std.json.Value fails { hub.util.HubError } {
+    if source_code.len() > hub.util.MAX_SOURCE_BYTES {
+        fail py_err("resource_limit", "Processor source exceeds 64 KiB.", .None, .None)
+    }
+    let _ = hub.util.validate_json_budget(input, "input")?
+    let prog = parse_program(source_code)?
+    let rt = Runtime {
+        prog,
+        steps: 0,
+        depth: 0,
+        globals: Map.new(),
+        funcs: Map.new(),
+    }
+    // Execute top-level statements (defs, imports, constants)
+    let top_res = exec_block(mut rt, rt.prog.body.clone(), false)?
+    let _ = top_res
+    let .Some(fn_idx) = rt.funcs.lookup(entrypoint) else {
+        fail py_err("runtime", "Processor raised NameError: missing function '$entrypoint'.", .None, .None)
+    }
+    let arg = json_to_py(input)
+    let out_val = call_user_fn(mut rt, fn_idx, [arg])?
+    let out_json = py_to_json(out_val)?
+    let _ = hub.util.validate_json_budget(out_json, "validation")?
+    out_json
+}
+
+priv fn py_err(category: str, msg: str, line: Option<i64>, col: Option<i64>) -> hub.util.HubError {
+    hub.util.err_diag(422, hub.util.Diagnostic {
+        category: category.clone(),
+        message: msg.clone(),
+        line,
+        column: col,
+    })
+}
+
+// ============================================================================
+// Lexer
+// ============================================================================
+
+@derive(Copy, Eq, Show)
+priv enum TokKind {
+    Ident
+    IntLit
+    FloatLit
+    StrLit
+    FStrLit
+    Newline
+    Indent
+    Dedent
+    Eof
+    LParen
+    RParen
+    LBracket
+    RBracket
+    LBrace
+    RBrace
+    Colon
+    Comma
+    Dot
+    Arrow
+    Assign
+    PlusEq
+    MinusEq
+    StarEq
+    SlashEq
+    Plus
+    Minus
+    Star
+    DoubleStar
+    Slash
+    DoubleSlash
+    Percent
+    EqEq
+    NotEq
+    Lt
+    LtEq
+    Gt
+    GtEq
+    Pipe
+    Amp
+    Caret
+    Tilde
+    Semi
+}
+
+priv struct Token {
+    kind: TokKind
+    text: str
+    line: i64
+    col: i64
+}
+
+priv fn tokenize(src: str) -> Vec<Token> fails { hub.util.HubError } {
+    let tokens: Vec<Token> = []
+    let bytes: [u8] = src
+    let n: u64 = bytes.len()
+    let i: u64 = 0
+    let line: i64 = 1
+    let line_start: u64 = 0
+    let indents: Vec<u64> = [0]
+    let bracket_depth: u64 = 0
+    let at_line_start: bool = true
+
+    while i < n {
+        if at_line_start && bracket_depth == 0 {
+            let spaces: u64 = 0
+            while i < n && (bytes[i] == ' ' || bytes[i] == '\t') {
+                spaces += if bytes[i] == '\t' { 4 } else { 1 }
+                i += 1
+            }
+            if i >= n { break }
+            let c: u8 = bytes[i]
+            if c == '#' {
+                while i < n && bytes[i] != '\n' { i += 1 }
+                continue
+            }
+            if c == '\r' {
+                i += 1
+                continue
+            }
+            if c == '\n' {
+                i += 1
+                line += 1
+                line_start = i
+                continue
+            }
+            at_line_start = false
+            let cur_indent: u64 = indents[indents.len() - 1]
+            let col: i64 = (i - line_start + 1).to_i64()
+            if spaces > cur_indent {
+                indents.push(spaces)
+                tokens.push(Token { kind: .Indent, text: "", line, col })
+            } else {
+                while indents.len() > 1 && spaces < indents[indents.len() - 1] {
+                    let _ = try indents.pop()
+                    tokens.push(Token { kind: .Dedent, text: "", line, col })
+                }
+                if spaces != indents[indents.len() - 1] {
+                    fail py_err("syntax", "Processor source contains invalid Python syntax.", .Some(line), .Some(col))
+                }
+            }
+        }
+
+        if i >= n { break }
+        let c: u8 = bytes[i]
+        let col: i64 = (i - line_start + 1).to_i64()
+
+        if c == ' ' || c == '\t' || c == '\r' {
+            i += 1
+            continue
+        }
+        if c == '\\' && i + 1 < n && (bytes[i + 1] == '\n' || (bytes[i + 1] == '\r' && i + 2 < n && bytes[i + 2] == '\n')) {
+            i += 1
+            if bytes[i] == '\r' { i += 1 }
+            i += 1
+            line += 1
+            line_start = i
+            continue
+        }
+        if c == '#' {
+            while i < n && bytes[i] != '\n' { i += 1 }
+            continue
+        }
+        if c == '\n' {
+            i += 1
+            if bracket_depth == 0 {
+                if tokens.len() > 0 {
+                    let prev = tokens[tokens.len() - 1].kind
+                    if prev != .Newline && prev != .Indent && prev != .Dedent {
+                        tokens.push(Token { kind: .Newline, text: "", line, col })
+                    }
+                }
+                at_line_start = true
+            }
+            line += 1
+            line_start = i
+            continue
+        }
+
+        // Prefixed strings: f"...", r"...", rf"...", fr"..."
+        if (c == 'f' || c == 'F' || c == 'r' || c == 'R') && i + 1 < n {
+            let is_f: bool = c == 'f' || c == 'F'
+            let is_r: bool = c == 'r' || c == 'R'
+            let next_c: u8 = bytes[i + 1]
+            let prefix_len: u64 = 0
+            if next_c == '"' || next_c == '\'' {
+                prefix_len = 1
+            } else if i + 2 < n && (bytes[i + 2] == '"' || bytes[i + 2] == '\'') {
+                if is_f && (next_c == 'r' || next_c == 'R') {
+                    is_r = true
+                    prefix_len = 2
+                } else if is_r && (next_c == 'f' || next_c == 'F') {
+                    is_f = true
+                    prefix_len = 2
+                }
+            }
+            if prefix_len > 0 {
+                i += prefix_len
+                let (val, new_i, new_line, new_ls) = lex_string(bytes, i, line, line_start, is_r)?
+                i = new_i
+                line = new_line
+                line_start = new_ls
+                tokens.push(Token { kind: if is_f { .FStrLit } else { .StrLit }, text: val, line, col })
+                continue
+            }
+        }
+
+        // Plain string
+        if c == '"' || c == '\'' {
+            let (val, new_i, new_line, new_ls) = lex_string(bytes, i, line, line_start, false)?
+            i = new_i
+            line = new_line
+            line_start = new_ls
+            tokens.push(Token { kind: .StrLit, text: val, line, col })
+            continue
+        }
+
+        // Number
+        if (c >= '0' && c <= '9') || (c == '.' && i + 1 < n && bytes[i + 1] >= '0' && bytes[i + 1] <= '9') {
+            let start = i
+            let is_float: bool = false
+            while i < n && ((bytes[i] >= '0' && bytes[i] <= '9') || bytes[i] == '_') { i += 1 }
+            if i < n && bytes[i] == '.' && !(i + 1 < n && bytes[i + 1] == '.') {
+                is_float = true
+                i += 1
+                while i < n && ((bytes[i] >= '0' && bytes[i] <= '9') || bytes[i] == '_') { i += 1 }
+            }
+            if i < n && (bytes[i] == 'e' || bytes[i] == 'E') {
+                is_float = true
+                i += 1
+                if i < n && (bytes[i] == '+' || bytes[i] == '-') { i += 1 }
+                while i < n && ((bytes[i] >= '0' && bytes[i] <= '9') || bytes[i] == '_') { i += 1 }
+            }
+            let raw_num = (std.bytes.to_str(bytes[start..i]) ?? "").replace("_", "")
+            tokens.push(Token { kind: if is_float { .FloatLit } else { .IntLit }, text: raw_num, line, col })
+            continue
+        }
+
+        // Identifier / keyword
+        if hub.util.is_ascii_ident_start(c) {
+            let start = i
+            while i < n && hub.util.is_ascii_ident_cont(bytes[i]) { i += 1 }
+            let ident = std.bytes.to_str(bytes[start..i]) ?? ""
+            tokens.push(Token { kind: .Ident, text: ident, line, col })
+            continue
+        }
+
+        // Two-char operators
+        if i + 1 < n {
+            let c2: u8 = bytes[i + 1]
+            if c == '-' && c2 == '>' { tokens.push(Token { kind: .Arrow, text: "->", line, col }); i += 2; continue }
+            if c == '=' && c2 == '=' { tokens.push(Token { kind: .EqEq, text: "==", line, col }); i += 2; continue }
+            if c == '!' && c2 == '=' { tokens.push(Token { kind: .NotEq, text: "!=", line, col }); i += 2; continue }
+            if c == '<' && c2 == '=' { tokens.push(Token { kind: .LtEq, text: "<=", line, col }); i += 2; continue }
+            if c == '>' && c2 == '=' { tokens.push(Token { kind: .GtEq, text: ">=", line, col }); i += 2; continue }
+            if c == '*' && c2 == '*' { tokens.push(Token { kind: .DoubleStar, text: "**", line, col }); i += 2; continue }
+            if c == '/' && c2 == '/' { tokens.push(Token { kind: .DoubleSlash, text: "//", line, col }); i += 2; continue }
+            if c == '+' && c2 == '=' { tokens.push(Token { kind: .PlusEq, text: "+=", line, col }); i += 2; continue }
+            if c == '-' && c2 == '=' { tokens.push(Token { kind: .MinusEq, text: "-=", line, col }); i += 2; continue }
+            if c == '*' && c2 == '=' { tokens.push(Token { kind: .StarEq, text: "*=", line, col }); i += 2; continue }
+            if c == '/' && c2 == '=' { tokens.push(Token { kind: .SlashEq, text: "/=", line, col }); i += 2; continue }
+        }
+
+        // Single-char punctuation
+        if c == '(' { bracket_depth += 1; tokens.push(Token { kind: .LParen, text: "(", line, col }); i += 1; continue }
+        if c == ')' { if bracket_depth > 0 { bracket_depth -= 1 }; tokens.push(Token { kind: .RParen, text: ")", line, col }); i += 1; continue }
+        if c == '[' { bracket_depth += 1; tokens.push(Token { kind: .LBracket, text: "[", line, col }); i += 1; continue }
+        if c == ']' { if bracket_depth > 0 { bracket_depth -= 1 }; tokens.push(Token { kind: .RBracket, text: "]", line, col }); i += 1; continue }
+        if c == '{' { bracket_depth += 1; tokens.push(Token { kind: .LBrace, text: "{", line, col }); i += 1; continue }
+        if c == '}' { if bracket_depth > 0 { bracket_depth -= 1 }; tokens.push(Token { kind: .RBrace, text: "}", line, col }); i += 1; continue }
+        if c == ':' { tokens.push(Token { kind: .Colon, text: ":", line, col }); i += 1; continue }
+        if c == ',' { tokens.push(Token { kind: .Comma, text: ",", line, col }); i += 1; continue }
+        if c == '.' { tokens.push(Token { kind: .Dot, text: ".", line, col }); i += 1; continue }
+        if c == '=' { tokens.push(Token { kind: .Assign, text: "=", line, col }); i += 1; continue }
+        if c == '+' { tokens.push(Token { kind: .Plus, text: "+", line, col }); i += 1; continue }
+        if c == '-' { tokens.push(Token { kind: .Minus, text: "-", line, col }); i += 1; continue }
+        if c == '*' { tokens.push(Token { kind: .Star, text: "*", line, col }); i += 1; continue }
+        if c == '/' { tokens.push(Token { kind: .Slash, text: "/", line, col }); i += 1; continue }
+        if c == '%' { tokens.push(Token { kind: .Percent, text: "%", line, col }); i += 1; continue }
+        if c == '<' { tokens.push(Token { kind: .Lt, text: "<", line, col }); i += 1; continue }
+        if c == '>' { tokens.push(Token { kind: .Gt, text: ">", line, col }); i += 1; continue }
+        if c == '|' { tokens.push(Token { kind: .Pipe, text: "|", line, col }); i += 1; continue }
+        if c == '&' { tokens.push(Token { kind: .Amp, text: "&", line, col }); i += 1; continue }
+        if c == '^' { tokens.push(Token { kind: .Caret, text: "^", line, col }); i += 1; continue }
+        if c == '~' { tokens.push(Token { kind: .Tilde, text: "~", line, col }); i += 1; continue }
+        if c == ';' { tokens.push(Token { kind: .Semi, text: ";", line, col }); i += 1; continue }
+
+        fail py_err("syntax", "Processor source contains invalid Python syntax.", .Some(line), .Some(col))
+    }
+
+    if tokens.len() > 0 {
+        let last = tokens[tokens.len() - 1].kind
+        if last != .Newline && last != .Dedent {
+            tokens.push(Token { kind: .Newline, text: "", line, col: 1 })
+        }
+    }
+    while indents.len() > 1 {
+        let _ = try indents.pop()
+        tokens.push(Token { kind: .Dedent, text: "", line, col: 1 })
+    }
+    tokens.push(Token { kind: .Eof, text: "", line, col: 1 })
+    tokens
+}
+
+priv fn lex_string(
+    bytes: [u8],
+    start: u64,
+    start_line: i64,
+    start_ls: u64,
+    raw_mode: bool,
+) -> (str, u64, i64, u64) fails { hub.util.HubError } {
+    let n: u64 = bytes.len()
+    let quote: u8 = bytes[start]
+    let triple: bool = start + 2 < n && bytes[start + 1] == quote && bytes[start + 2] == quote
+    let i: u64 = if triple { start + 3 } else { start + 1 }
+    let line: i64 = start_line
+    let ls: u64 = start_ls
+    let out = std.bytes.Bytes.new()
+
+    while i < n {
+        let c: u8 = bytes[i]
+        if triple {
+            if c == quote && i + 2 < n && bytes[i + 1] == quote && bytes[i + 2] == quote {
+                let s = try { out.to_str()? } catch { _ => fail py_err("syntax", "Invalid UTF-8 string.", .Some(line), .None) }
+                return (s, i + 3, line, ls)
+            }
+        } else {
+            if c == quote {
+                let s = try { out.to_str()? } catch { _ => fail py_err("syntax", "Invalid UTF-8 string.", .Some(line), .None) }
+                return (s, i + 1, line, ls)
+            }
+            if c == '\n' {
+                fail py_err("syntax", "Processor source contains invalid Python syntax.", .Some(line), .None)
+            }
+        }
+        if c == '\\' && i + 1 < n {
+            if raw_mode {
+                out.push_byte(c)
+                out.push_byte(bytes[i + 1])
+                i += 2
+                continue
+            }
+            let esc: u8 = bytes[i + 1]
+            if esc == 'n' { out.push_byte('\n'); i += 2; continue }
+            if esc == 'r' { out.push_byte('\r'); i += 2; continue }
+            if esc == 't' { out.push_byte('\t'); i += 2; continue }
+            if esc == '\\' { out.push_byte('\\'); i += 2; continue }
+            if esc == '\'' { out.push_byte('\''); i += 2; continue }
+            if esc == '"' { out.push_byte('"'); i += 2; continue }
+            if esc == '0' { out.push_byte('\0'); i += 2; continue }
+            if esc == '\n' { i += 2; line += 1; ls = i; continue }
+            out.push_byte('\\')
+            out.push_byte(esc)
+            i += 2
+            continue
+        }
+        if c == '\n' {
+            line += 1
+            ls = i + 1
+        }
+        out.push_byte(c)
+        i += 1
+    }
+    fail py_err("syntax", "Processor source contains invalid Python syntax.", .Some(start_line), .None)
+}
+
+// ============================================================================
+// AST (Arena-Indexed)
+// ============================================================================
+
+priv struct Program {
+    exprs: Vec<Expr>
+    stmts: Vec<Stmt>
+    body: Vec<u64>
+}
+
+priv enum Expr {
+    NoneLit
+    BoolLit { v: bool }
+    IntLit { v: i64 }
+    FloatLit { v: f64 }
+    StrLit { v: str }
+    FStr { raw: str }
+    Var { name: str }
+    ListLit { items: Vec<u64> }
+    DictLit { keys: Vec<u64>, vals: Vec<u64> }
+    ListComp { elt: u64, target: str, iter: u64, cond: Option<u64> }
+    DictComp { key_e: u64, val_e: u64, target: str, iter: u64, cond: Option<u64> }
+    Unary { op: str, arg: u64 }
+    Binary { op: str, left: u64, right: u64 }
+    IfExpr { cond: u64, then_e: u64, else_e: u64 }
+    Attr { obj: u64, name: str }
+    Index { obj: u64, idx: u64 }
+    Slice { obj: u64, start: Option<u64>, stop: Option<u64> }
+    Call { func: u64, args: Vec<u64>, kw_names: Vec<str>, kw_vals: Vec<u64> }
+}
+
+priv struct FuncParam {
+    name: str
+    default_expr: Option<u64>
+}
+
+priv enum Stmt {
+    Pass
+    Break
+    Continue
+    ExprStmt { expr: u64 }
+    Return { val: Option<u64> }
+    Assign { name: str, val: u64 }
+    TupleAssign { names: Vec<str>, val: u64 }
+    IndexAssign { obj: u64, idx: u64, val: u64 }
+    AugAssign { name: str, op: str, val: u64 }
+    If { branches: Vec<(u64, Vec<u64>)>, else_body: Vec<u64> }
+    For { targets: Vec<str>, iter: u64, body: Vec<u64> }
+    While { cond: u64, body: Vec<u64> }
+    FuncDef { name: str, params: Vec<FuncParam>, body: Vec<u64> }
+    ImportJson { alias: str }
+    Raise { msg: Option<u64> }
+    TryExcept { try_body: Vec<u64>, except_body: Vec<u64> }
+}
+
+priv struct Parser {
+    tokens: Vec<Token>
+    pos: u64
+    exprs: Vec<Expr>
+    stmts: Vec<Stmt>
+}
+
+priv fn Parser.peek(p: Parser) -> Token {
+    if p.pos < p.tokens.len() { p.tokens[p.pos].clone() } else { Token { kind: .Eof, text: "", line: 1, col: 1 } }
+}
+
+priv fn Parser.peek_at(p: Parser, offset: u64) -> Token {
+    let idx = p.pos + offset
+    if idx < p.tokens.len() { p.tokens[idx].clone() } else { Token { kind: .Eof, text: "", line: 1, col: 1 } }
+}
+
+priv fn Parser.advance(mut p: Parser) -> Token {
+    let t = p.peek()
+    if p.pos < p.tokens.len() { p.pos += 1 }
+    t
+}
+
+priv fn Parser.add_expr(mut p: Parser, move e: Expr) -> u64 {
+    let id = p.exprs.len()
+    p.exprs.push(move e)
+    id
+}
+
+priv fn Parser.add_stmt(mut p: Parser, move s: Stmt) -> u64 {
+    let id = p.stmts.len()
+    p.stmts.push(move s)
+    id
+}
+
+priv fn Parser.expect(mut p: Parser, kind: TokKind) -> Token fails { hub.util.HubError } {
+    let t = p.peek()
+    if t.kind != kind {
+        fail py_err("syntax", "Processor source contains invalid Python syntax.", .Some(t.line), .Some(t.col))
+    }
+    p.advance()
+}
+
+priv fn Parser.expect_kw(mut p: Parser, kw: str) fails { hub.util.HubError } {
+    let t = p.peek()
+    if t.kind != .Ident || t.text != kw {
+        fail py_err("syntax", "Processor source contains invalid Python syntax.", .Some(t.line), .Some(t.col))
+    }
+    let _ = p.advance()
+}
+
+priv fn Parser.is_kw(p: Parser, kw: str) -> bool {
+    let t = p.peek()
+    t.kind == .Ident && t.text == kw
+}
+
+priv fn Parser.skip_newlines(mut p: Parser) {
+    while p.peek().kind == .Newline || p.peek().kind == .Semi {
+        let _ = p.advance()
+    }
+}
+
+priv fn parse_program(src: str) -> Program fails { hub.util.HubError } {
+    let tokens = tokenize(src)?
+    let p = Parser { tokens, pos: 0, exprs: [], stmts: [] }
+    let body: Vec<u64> = []
+    p.skip_newlines()
+    while p.peek().kind != .Eof {
+        body.push(parse_stmt(mut p)?)
+        p.skip_newlines()
+    }
+    Program { exprs: p.exprs, stmts: p.stmts, body }
+}
+
+priv fn parse_block(mut p: Parser) -> Vec<u64> fails { hub.util.HubError } {
+    let _ = p.expect(.Colon)?
+    if p.peek().kind != .Newline {
+        // Inline suite
+        let s = parse_simple_stmt(mut p)?
+        if p.peek().kind == .Newline { let _ = p.advance() }
+        return [s]
+    }
+    p.skip_newlines()
+    let _ = p.expect(.Indent)?
+    let stmts: Vec<u64> = []
+    p.skip_newlines()
+    while p.peek().kind != .Dedent && p.peek().kind != .Eof {
+        stmts.push(parse_stmt(mut p)?)
+        p.skip_newlines()
+    }
+    if p.peek().kind == .Dedent { let _ = p.advance() }
+    stmts
+}
+
+priv fn parse_stmt(mut p: Parser) -> u64 fails { hub.util.HubError } {
+    let t = p.peek()
+    if t.kind == .Ident {
+        if t.text == "def" { return parse_funcdef(mut p)? }
+        if t.text == "if" { return parse_if(mut p)? }
+        if t.text == "for" { return parse_for(mut p)? }
+        if t.text == "while" { return parse_while(mut p)? }
+        if t.text == "try" { return parse_try(mut p)? }
+    }
+    let s = parse_simple_stmt(mut p)?
+    if p.peek().kind == .Newline || p.peek().kind == .Semi {
+        let _ = p.advance()
+    }
+    s
+}
+
+priv fn skip_type_annotation(mut p: Parser) fails { hub.util.HubError } {
+    let depth: u64 = 0
+    while p.peek().kind != .Eof {
+        let k = p.peek().kind
+        if k == .LParen || k == .LBracket || k == .LBrace {
+            depth += 1
+            let _ = p.advance()
+            continue
+        }
+        if k == .RParen || k == .RBracket || k == .RBrace {
+            if depth == 0 { break }
+            depth -= 1
+            let _ = p.advance()
+            continue
+        }
+        if depth == 0 && (k == .Comma || k == .Assign || k == .Colon || k == .Newline) {
+            break
+        }
+        let _ = p.advance()
+    }
+}
+
+priv fn parse_funcdef(mut p: Parser) -> u64 fails { hub.util.HubError } {
+    p.expect_kw("def")?
+    let name_tok = p.expect(.Ident)?
+    let _ = p.expect(.LParen)?
+    let params: Vec<FuncParam> = []
+    while p.peek().kind != .RParen && p.peek().kind != .Eof {
+        let pname = p.expect(.Ident)?.text
+        if p.peek().kind == .Colon {
+            let _ = p.advance()
+            skip_type_annotation(mut p)?
+        }
+        let def_e: Option<u64> = if p.peek().kind == .Assign {
+            let _ = p.advance()
+            .Some(parse_expr(mut p)?)
+        } else {
+            .None
+        }
+        params.push(FuncParam { name: pname, default_expr: def_e })
+        if p.peek().kind == .Comma {
+            let _ = p.advance()
+        } else {
+            break
+        }
+    }
+    let _ = p.expect(.RParen)?
+    if p.peek().kind == .Arrow {
+        let _ = p.advance()
+        skip_type_annotation(mut p)?
+    }
+    let body = parse_block(mut p)?
+    p.add_stmt(.FuncDef { name: name_tok.text, params, body })
+}
+
+priv fn parse_if(mut p: Parser) -> u64 fails { hub.util.HubError } {
+    p.expect_kw("if")?
+    let branches: Vec<(u64, Vec<u64>)> = []
+    let cond = parse_expr(mut p)?
+    let body = parse_block(mut p)?
+    branches.push((cond, body))
+    p.skip_newlines()
+    while p.is_kw("elif") {
+        let _ = p.advance()
+        let c = parse_expr(mut p)?
+        let b = parse_block(mut p)?
+        branches.push((c, b))
+        p.skip_newlines()
+    }
+    let else_body: Vec<u64> = if p.is_kw("else") {
+        let _ = p.advance()
+        parse_block(mut p)?
+    } else {
+        []
+    }
+    p.add_stmt(.If { branches, else_body })
+}
+
+priv fn parse_for(mut p: Parser) -> u64 fails { hub.util.HubError } {
+    p.expect_kw("for")?
+    let targets: Vec<str> = []
+    let has_paren: bool = p.peek().kind == .LParen
+    if has_paren { let _ = p.advance() }
+    targets.push(p.expect(.Ident)?.text.clone())
+    while p.peek().kind == .Comma {
+        let _ = p.advance()
+        if p.is_kw("in") || p.peek().kind == .RParen { break }
+        targets.push(p.expect(.Ident)?.text.clone())
+    }
+    if has_paren { let _ = p.expect(.RParen)? }
+    p.expect_kw("in")?
+    let iter = parse_expr(mut p)?
+    let body = parse_block(mut p)?
+    p.add_stmt(.For { targets, iter, body })
+}
+
+priv fn parse_while(mut p: Parser) -> u64 fails { hub.util.HubError } {
+    p.expect_kw("while")?
+    let cond = parse_expr(mut p)?
+    let body = parse_block(mut p)?
+    p.add_stmt(.While { cond, body })
+}
+
+priv fn parse_try(mut p: Parser) -> u64 fails { hub.util.HubError } {
+    p.expect_kw("try")?
+    let try_body = parse_block(mut p)?
+    p.skip_newlines()
+    p.expect_kw("except")?
+    // Skip optional exception type and `as e`
+    while p.peek().kind != .Colon && p.peek().kind != .Eof {
+        let _ = p.advance()
+    }
+    let except_body = parse_block(mut p)?
+    p.skip_newlines()
+    if p.is_kw("finally") {
+        let _ = p.advance()
+        let _ = parse_block(mut p)?
+    }
+    p.add_stmt(.TryExcept { try_body, except_body })
+}
+
+priv fn parse_simple_stmt(mut p: Parser) -> u64 fails { hub.util.HubError } {
+    let t = p.peek()
+    if t.kind == .Ident {
+        if t.text == "pass" {
+            let _ = p.advance()
+            return p.add_stmt(.Pass)
+        }
+        if t.text == "break" {
+            let _ = p.advance()
+            return p.add_stmt(.Break)
+        }
+        if t.text == "continue" {
+            let _ = p.advance()
+            return p.add_stmt(.Continue)
+        }
+        if t.text == "return" {
+            let _ = p.advance()
+            let k = p.peek().kind
+            if k == .Newline || k == .Eof || k == .Semi || k == .Dedent {
+                return p.add_stmt(.Return { val: .None })
+            }
+            let e = parse_expr_or_tuple(mut p)?
+            return p.add_stmt(.Return { val: .Some(e) })
+        }
+        if t.text == "raise" {
+            let _ = p.advance()
+            let k = p.peek().kind
+            if k == .Newline || k == .Eof || k == .Semi || k == .Dedent {
+                return p.add_stmt(.Raise { msg: .None })
+            }
+            let e = parse_expr(mut p)?
+            return p.add_stmt(.Raise { msg: .Some(e) })
+        }
+        if t.text == "import" {
+            let _ = p.advance()
+            let mod_tok = p.expect(.Ident)?
+            if mod_tok.text != "json" {
+                fail py_err("runtime", "Processor raised ImportError: only 'json' import is supported.", .Some(mod_tok.line), .Some(mod_tok.col))
+            }
+            let alias = if p.is_kw("as") {
+                let _ = p.advance()
+                p.expect(.Ident)?.text
+            } else {
+                "json"
+            }
+            return p.add_stmt(.ImportJson { alias })
+        }
+        if t.text == "from" {
+            let _ = p.advance()
+            let mod_tok = p.expect(.Ident)?
+            if mod_tok.text != "json" {
+                fail py_err("runtime", "Processor raised ImportError.", .Some(mod_tok.line), .Some(mod_tok.col))
+            }
+            p.expect_kw("import")?
+            let _ = p.expect(.Ident)?
+            return p.add_stmt(.ImportJson { alias: "json" })
+        }
+    }
+
+    // Check tuple unpack assignment: a, b = expr
+    if t.kind == .Ident && p.peek_at(1).kind == .Comma {
+        let save = p.pos
+        let names: Vec<str> = [p.advance().text]
+        let ok: bool = true
+        while p.peek().kind == .Comma {
+            let _ = p.advance()
+            if p.peek().kind == .Ident {
+                names.push(p.advance().text.clone())
+            } else {
+                ok = false
+                break
+            }
+        }
+        if ok && p.peek().kind == .Assign {
+            let _ = p.advance()
+            let val = parse_expr_or_tuple(mut p)?
+            return p.add_stmt(.TupleAssign { names, val })
+        }
+        p.pos = save
+    }
+
+    // Check annotated assignment: x: int = expr
+    if t.kind == .Ident && p.peek_at(1).kind == .Colon {
+        let name = p.advance().text
+        let _ = p.advance()
+        skip_type_annotation(mut p)?
+        if p.peek().kind == .Assign {
+            let _ = p.advance()
+            let val = parse_expr_or_tuple(mut p)?
+            return p.add_stmt(.Assign { name, val })
+        }
+        return p.add_stmt(.Pass)
+    }
+
+    // Parse LHS expression
+    let lhs = parse_expr(mut p)?
+    let next_k = p.peek().kind
+    if next_k == .Assign {
+        let _ = p.advance()
+        let val = parse_expr_or_tuple(mut p)?
+        match p.exprs[lhs] {
+            .Var { name } => return p.add_stmt(.Assign { name: name.clone(), val }),
+            .Index { obj, idx } => return p.add_stmt(.IndexAssign { obj, idx, val }),
+            _ => fail py_err("syntax", "Processor source contains invalid Python syntax.", .Some(t.line), .Some(t.col)),
+        }
+    }
+    if next_k == .PlusEq || next_k == .MinusEq || next_k == .StarEq || next_k == .SlashEq {
+        let op = match next_k {
+            .PlusEq => "+",
+            .MinusEq => "-",
+            .StarEq => "*",
+            _ => "/",
+        }
+        let _ = p.advance()
+        let val = parse_expr(mut p)?
+        match p.exprs[lhs] {
+            .Var { name } => return p.add_stmt(.AugAssign { name: name.clone(), op, val }),
+            _ => fail py_err("syntax", "Processor source contains invalid Python syntax.", .Some(t.line), .Some(t.col)),
+        }
+    }
+    p.add_stmt(.ExprStmt { expr: lhs })
+}
+
+priv fn parse_expr_or_tuple(mut p: Parser) -> u64 fails { hub.util.HubError } {
+    let first = parse_expr(mut p)?
+    if p.peek().kind != .Comma { return first }
+    let items: Vec<u64> = [first]
+    while p.peek().kind == .Comma {
+        let _ = p.advance()
+        let k = p.peek().kind
+        if k == .Newline || k == .Eof || k == .RParen || k == .Semi { break }
+        items.push(parse_expr(mut p)?)
+    }
+    p.add_expr(.ListLit { items })
+}
+
+priv fn parse_expr(mut p: Parser) -> u64 fails { hub.util.HubError } {
+    let expr = parse_or(mut p)?
+    if p.is_kw("if") {
+        let _ = p.advance()
+        let cond = parse_or(mut p)?
+        p.expect_kw("else")?
+        let else_e = parse_expr(mut p)?
+        return p.add_expr(.IfExpr { cond, then_e: expr, else_e })
+    }
+    expr
+}
+
+priv fn parse_or(mut p: Parser) -> u64 fails { hub.util.HubError } {
+    let left = parse_and(mut p)?
+    while p.is_kw("or") {
+        let _ = p.advance()
+        let right = parse_and(mut p)?
+        left = p.add_expr(.Binary { op: "or", left, right })
+    }
+    left
+}
+
+priv fn parse_and(mut p: Parser) -> u64 fails { hub.util.HubError } {
+    let left = parse_not(mut p)?
+    while p.is_kw("and") {
+        let _ = p.advance()
+        let right = parse_not(mut p)?
+        left = p.add_expr(.Binary { op: "and", left, right })
+    }
+    left
+}
+
+priv fn parse_not(mut p: Parser) -> u64 fails { hub.util.HubError } {
+    if p.is_kw("not") {
+        let _ = p.advance()
+        let arg = parse_not(mut p)?
+        return p.add_expr(.Unary { op: "not", arg })
+    }
+    parse_comparison(mut p)?
+}
+
+priv fn parse_comparison(mut p: Parser) -> u64 fails { hub.util.HubError } {
+    let left = parse_add(mut p)?
+    loop {
+        let k = p.peek().kind
+        let op: Option<str> = if k == .EqEq {
+            let _ = p.advance(); .Some("==")
+        } else if k == .NotEq {
+            let _ = p.advance(); .Some("!=")
+        } else if k == .Lt {
+            let _ = p.advance(); .Some("<")
+        } else if k == .LtEq {
+            let _ = p.advance(); .Some("<=")
+        } else if k == .Gt {
+            let _ = p.advance(); .Some(">")
+        } else if k == .GtEq {
+            let _ = p.advance(); .Some(">=")
+        } else if p.is_kw("in") {
+            let _ = p.advance(); .Some("in")
+        } else if p.is_kw("not") && p.peek_at(1).kind == .Ident && p.peek_at(1).text == "in" {
+            let _ = p.advance(); let _ = p.advance(); .Some("not in")
+        } else if p.is_kw("is") {
+            let _ = p.advance()
+            if p.is_kw("not") { let _ = p.advance(); .Some("is not") } else { .Some("is") }
+        } else {
+            .None
+        }
+        let .Some(op_s) = op else { break }
+        let right = parse_add(mut p)?
+        left = p.add_expr(.Binary { op: op_s, left, right })
+    }
+    left
+}
+
+priv fn parse_add(mut p: Parser) -> u64 fails { hub.util.HubError } {
+    let left = parse_mul(mut p)?
+    loop {
+        let k = p.peek().kind
+        if k == .Plus {
+            let _ = p.advance()
+            let right = parse_mul(mut p)?
+            left = p.add_expr(.Binary { op: "+", left, right })
+        } else if k == .Minus {
+            let _ = p.advance()
+            let right = parse_mul(mut p)?
+            left = p.add_expr(.Binary { op: "-", left, right })
+        } else if k == .Pipe {
+            let _ = p.advance()
+            let right = parse_mul(mut p)?
+            left = p.add_expr(.Binary { op: "|", left, right })
+        } else {
+            break
+        }
+    }
+    left
+}
+
+priv fn parse_mul(mut p: Parser) -> u64 fails { hub.util.HubError } {
+    let left = parse_unary(mut p)?
+    loop {
+        let k = p.peek().kind
+        let op: Option<str> = if k == .Star {
+            let _ = p.advance(); .Some("*")
+        } else if k == .Slash {
+            let _ = p.advance(); .Some("/")
+        } else if k == .DoubleSlash {
+            let _ = p.advance(); .Some("//")
+        } else if k == .Percent {
+            let _ = p.advance(); .Some("%")
+        } else {
+            .None
+        }
+        let .Some(op_s) = op else { break }
+        let right = parse_unary(mut p)?
+        left = p.add_expr(.Binary { op: op_s, left, right })
+    }
+    left
+}
+
+priv fn parse_unary(mut p: Parser) -> u64 fails { hub.util.HubError } {
+    let k = p.peek().kind
+    if k == .Minus {
+        let _ = p.advance()
+        let arg = parse_unary(mut p)?
+        return p.add_expr(.Unary { op: "-", arg })
+    }
+    if k == .Plus {
+        let _ = p.advance()
+        return parse_unary(mut p)?
+    }
+    parse_power(mut p)?
+}
+
+priv fn parse_power(mut p: Parser) -> u64 fails { hub.util.HubError } {
+    let left = parse_postfix(mut p)?
+    if p.peek().kind == .DoubleStar {
+        let _ = p.advance()
+        let right = parse_unary(mut p)?
+        return p.add_expr(.Binary { op: "**", left, right })
+    }
+    left
+}
+
+priv fn parse_postfix(mut p: Parser) -> u64 fails { hub.util.HubError } {
+    let expr = parse_primary(mut p)?
+    loop {
+        let k = p.peek().kind
+        if k == .Dot {
+            let _ = p.advance()
+            let name = p.expect(.Ident)?.text
+            expr = p.add_expr(.Attr { obj: expr, name })
+        } else if k == .LBracket {
+            let _ = p.advance()
+            let start_e: Option<u64> = if p.peek().kind == .Colon {
+                .None
+            } else {
+                .Some(parse_expr(mut p)?)
+            }
+            if p.peek().kind == .Colon {
+                let _ = p.advance()
+                let stop_e: Option<u64> = if p.peek().kind == .RBracket {
+                    .None
+                } else {
+                    .Some(parse_expr(mut p)?)
+                }
+                let _ = p.expect(.RBracket)?
+                expr = p.add_expr(.Slice { obj: expr, start: start_e, stop: stop_e })
+            } else {
+                let _ = p.expect(.RBracket)?
+                let .Some(idx_e) = start_e else {
+                    fail py_err("syntax", "Processor source contains invalid Python syntax.", .None, .None)
+                }
+                expr = p.add_expr(.Index { obj: expr, idx: idx_e })
+            }
+        } else if k == .LParen {
+            let _ = p.advance()
+            let args: Vec<u64> = []
+            let kw_names: Vec<str> = []
+            let kw_vals: Vec<u64> = []
+            while p.peek().kind != .RParen && p.peek().kind != .Eof {
+                if p.peek().kind == .Ident && p.peek_at(1).kind == .Assign {
+                    let kn = p.advance().text
+                    let _ = p.advance()
+                    let kv = parse_expr(mut p)?
+                    kw_names.push(kn)
+                    kw_vals.push(kv)
+                } else {
+                    let a = parse_expr(mut p)?
+                    // Handle generator expr inside call: sum(x for x in xs)
+                    if p.is_kw("for") {
+                        let _ = p.advance()
+                        let tgt = p.expect(.Ident)?.text
+                        p.expect_kw("in")?
+                        let it = parse_or(mut p)?
+                        let cond: Option<u64> = if p.is_kw("if") {
+                            let _ = p.advance()
+                            .Some(parse_or(mut p)?)
+                        } else {
+                            .None
+                        }
+                        args.push(p.add_expr(.ListComp { elt: a, target: tgt, iter: it, cond }))
+                    } else {
+                        args.push(a)
+                    }
+                }
+                if p.peek().kind == .Comma {
+                    let _ = p.advance()
+                } else {
+                    break
+                }
+            }
+            let _ = p.expect(.RParen)?
+            expr = p.add_expr(.Call { func: expr, args, kw_names, kw_vals })
+        } else {
+            break
+        }
+    }
+    expr
+}
+
+priv fn parse_primary(mut p: Parser) -> u64 fails { hub.util.HubError } {
+    let t = p.peek()
+    if t.kind == .IntLit {
+        let _ = p.advance()
+        let v = try { std.num.parse_i64(t.text)? } catch { _ => fail py_err("syntax", "Invalid integer literal.", .Some(t.line), .Some(t.col)) }
+        return p.add_expr(.IntLit { v })
+    }
+    if t.kind == .FloatLit {
+        let _ = p.advance()
+        let v = try { std.num.parse_f64(t.text)? } catch { _ => fail py_err("syntax", "Invalid float literal.", .Some(t.line), .Some(t.col)) }
+        return p.add_expr(.FloatLit { v })
+    }
+    if t.kind == .StrLit {
+        let _ = p.advance()
+        let combined: str = t.text.clone()
+        while p.peek().kind == .StrLit {
+            combined.push(p.advance().text)
+        }
+        return p.add_expr(.StrLit { v: combined })
+    }
+    if t.kind == .FStrLit {
+        let _ = p.advance()
+        return p.add_expr(.FStr { raw: t.text })
+    }
+    if t.kind == .Ident {
+        let _ = p.advance()
+        if t.text == "None" { return p.add_expr(.NoneLit) }
+        if t.text == "True" { return p.add_expr(.BoolLit { v: true }) }
+        if t.text == "False" { return p.add_expr(.BoolLit { v: false }) }
+        return p.add_expr(.Var { name: t.text })
+    }
+    if t.kind == .LParen {
+        let _ = p.advance()
+        if p.peek().kind == .RParen {
+            let _ = p.advance()
+            return p.add_expr(.ListLit { items: [] })
+        }
+        let first = parse_expr(mut p)?
+        if p.is_kw("for") {
+            let _ = p.advance()
+            let tgt = p.expect(.Ident)?.text
+            p.expect_kw("in")?
+            let it = parse_or(mut p)?
+            let cond: Option<u64> = if p.is_kw("if") {
+                let _ = p.advance()
+                .Some(parse_or(mut p)?)
+            } else {
+                .None
+            }
+            let _ = p.expect(.RParen)?
+            return p.add_expr(.ListComp { elt: first, target: tgt, iter: it, cond })
+        }
+        if p.peek().kind == .Comma {
+            let items: Vec<u64> = [first]
+            while p.peek().kind == .Comma {
+                let _ = p.advance()
+                if p.peek().kind == .RParen { break }
+                items.push(parse_expr(mut p)?)
+            }
+            let _ = p.expect(.RParen)?
+            return p.add_expr(.ListLit { items })
+        }
+        let _ = p.expect(.RParen)?
+        return first
+    }
+    if t.kind == .LBracket {
+        let _ = p.advance()
+        if p.peek().kind == .RBracket {
+            let _ = p.advance()
+            return p.add_expr(.ListLit { items: [] })
+        }
+        let first = parse_expr(mut p)?
+        if p.is_kw("for") {
+            let _ = p.advance()
+            let tgt = p.expect(.Ident)?.text
+            p.expect_kw("in")?
+            let it = parse_or(mut p)?
+            let cond: Option<u64> = if p.is_kw("if") {
+                let _ = p.advance()
+                .Some(parse_or(mut p)?)
+            } else {
+                .None
+            }
+            let _ = p.expect(.RBracket)?
+            return p.add_expr(.ListComp { elt: first, target: tgt, iter: it, cond })
+        }
+        let items: Vec<u64> = [first]
+        while p.peek().kind == .Comma {
+            let _ = p.advance()
+            if p.peek().kind == .RBracket { break }
+            items.push(parse_expr(mut p)?)
+        }
+        let _ = p.expect(.RBracket)?
+        return p.add_expr(.ListLit { items })
+    }
+    if t.kind == .LBrace {
+        let _ = p.advance()
+        if p.peek().kind == .RBrace {
+            let _ = p.advance()
+            return p.add_expr(.DictLit { keys: [], vals: [] })
+        }
+        let k0 = parse_expr(mut p)?
+        if p.peek().kind == .Colon {
+            let _ = p.advance()
+            let v0 = parse_expr(mut p)?
+            if p.is_kw("for") {
+                let _ = p.advance()
+                let tgt = p.expect(.Ident)?.text
+                p.expect_kw("in")?
+                let it = parse_or(mut p)?
+                let cond: Option<u64> = if p.is_kw("if") {
+                    let _ = p.advance()
+                    .Some(parse_or(mut p)?)
+                } else {
+                    .None
+                }
+                let _ = p.expect(.RBrace)?
+                return p.add_expr(.DictComp { key_e: k0, val_e: v0, target: tgt, iter: it, cond })
+            }
+            let keys: Vec<u64> = [k0]
+            let vals: Vec<u64> = [v0]
+            while p.peek().kind == .Comma {
+                let _ = p.advance()
+                if p.peek().kind == .RBrace { break }
+                let k = parse_expr(mut p)?
+                let _ = p.expect(.Colon)?
+                let v = parse_expr(mut p)?
+                keys.push(k)
+                vals.push(v)
+            }
+            let _ = p.expect(.RBrace)?
+            return p.add_expr(.DictLit { keys, vals })
+        }
+        // Set literal -> represent as list of unique items
+        let items: Vec<u64> = [k0]
+        while p.peek().kind == .Comma {
+            let _ = p.advance()
+            if p.peek().kind == .RBrace { break }
+            items.push(parse_expr(mut p)?)
+        }
+        let _ = p.expect(.RBrace)?
+        return p.add_expr(.ListLit { items })
+    }
+    fail py_err("syntax", "Processor source contains invalid Python syntax.", .Some(t.line), .Some(t.col))
+}
+
+// ============================================================================
+// Runtime Values & Evaluator
+// ============================================================================
+
+priv enum PyVal {
+    NoneVal
+    Bool { v: bool }
+    Int { v: i64 }
+    Float { v: f64 }
+    Str { v: str }
+    List { items: Vec<PyVal> }
+    Dict { keys: Vec<str>, vals: Vec<PyVal> }
+    JsonMod
+}
+
+priv struct FuncInfo {
+    params: Vec<FuncParam>
+    body: Vec<u64>
+}
+
+priv struct Runtime {
+    prog: Program
+    steps: u64
+    depth: u64
+    globals: Map<str, PyVal>
+    funcs: Map<str, u64>
+}
+
+priv enum Flow {
+    Normal
+    Returned { val: PyVal }
+    Broke
+    Continued
+}
+
+priv fn Runtime.tick(mut rt: Runtime) fails { hub.util.HubError } {
+    rt.steps += 1
+    if rt.steps > MAX_STEPS {
+        fail py_err("resource_limit", "Processor exceeded its execution resource limit.", .None, .None)
+    }
+}
+
+priv fn json_to_py(v: std.json.Value) -> PyVal {
+    match v {
+        .Null => .NoneVal,
+        .Bool { value } => .Bool { v: value },
+        .Number { .. } => {
+            if v.as_i64() is .Some(n) {
+                .Int { v: n }
+            } else {
+                .Float { v: v.as_f64() ?? 0.0 }
+            }
+        },
+        .Str { value } => .Str { v: value.clone() },
+        .List { items } => {
+            let out: Vec<PyVal> = []
+            for i in 0..items.len() {
+                out.push(json_to_py(items.get(i)))
+            }
+            .List { items: out }
+        },
+        .Object { .. } => {
+            let keys: Vec<str> = []
+            let vals: Vec<PyVal> = []
+            for pair in hub.util.obj_entries(v) {
+                keys.push(pair.0.clone())
+                vals.push(json_to_py(pair.1))
+            }
+            .Dict { keys, vals }
+        },
+    }
+}
+
+priv fn py_to_json(v: PyVal) -> std.json.Value fails { hub.util.HubError } {
+    match v {
+        .NoneVal => hub.util.j_null(),
+        .Bool { v: b } => hub.util.j_bool(b),
+        .Int { v: n } => hub.util.j_int(n),
+        .Float { v: f } => {
+            if !std.f64.is_finite(f) {
+                fail py_err("validation", "JSON numbers must be finite.", .None, .None)
+            }
+            hub.util.j_f64(f)
+        },
+        .Str { v: s } => hub.util.j_str(s),
+        .List { items } => {
+            let out: Vec<std.json.Value> = []
+            for item in items {
+                out.push(py_to_json(item)?)
+            }
+            hub.util.j_list(out)
+        },
+        .Dict { keys, vals } => {
+            let o = std.json.object()
+            let n: u64 = std.num.min<u64>(keys.len(), vals.len())
+            for i in 0..n {
+                o.push(keys[i], py_to_json(vals[i])?)
+            }
+            o.finish()
+        },
+        .JsonMod => fail py_err("validation", "Processor returned an unsupported value.", .None, .None),
+    }
+}
+
+priv fn py_truthy(v: PyVal) -> bool {
+    match v {
+        .NoneVal => false,
+        .Bool { v: b } => b,
+        .Int { v: n } => n != 0,
+        .Float { v: f } => f != 0.0,
+        .Str { v: s } => s.len() > 0,
+        .List { items } => items.len() > 0,
+        .Dict { keys, .. } => keys.len() > 0,
+        .JsonMod => true,
+    }
+}
+
+priv fn py_to_f64(v: PyVal) -> Option<f64> {
+    match v {
+        .Int { v: n } => .Some(n.to_f64()),
+        .Float { v: f } => .Some(f),
+        .Bool { v: b } => .Some(if b { 1.0 } else { 0.0 }),
+        _ => .None,
+    }
+}
+
+priv fn py_str_repr(v: PyVal) -> str {
+    match v {
+        .NoneVal => "None",
+        .Bool { v: b } => if b { "True" } else { "False" },
+        .Int { v: n } => "$n",
+        .Float { v: f } => std.json.encode(f),
+        .Str { v: s } => s.clone(),
+        .List { .. } | .Dict { .. } => {
+            let j = try { py_to_json(v)? } catch { _ => hub.util.j_null() }
+            j.encode()
+        },
+        .JsonMod => "<module 'json'>",
+    }
+}
+
+priv fn py_eq(a: PyVal, b: PyVal) -> bool {
+    match a {
+        .NoneVal => b is .NoneVal,
+        .Bool { v: av } => {
+            match b {
+                .Bool { v: bv } => av == bv,
+                .Int { v: bi } => (if av { 1i64 } else { 0i64 }) == bi,
+                .Float { v: bf } => (if av { 1.0f64 } else { 0.0f64 }) == bf,
+                _ => false,
+            }
+        },
+        .Int { v: av } => {
+            match b {
+                .Int { v: bv } => av == bv,
+                .Float { v: bv } => av.to_f64() == bv,
+                .Bool { v: bv } => av == (if bv { 1i64 } else { 0i64 }),
+                _ => false,
+            }
+        },
+        .Float { v: av } => {
+            if py_to_f64(b) is .Some(bv) { av == bv } else { false }
+        },
+        .Str { v: av } => {
+            if b is .Str { v: bv } { av == bv } else { false }
+        },
+        .List { items: al } => {
+            if b is .List { items: bl } {
+                if al.len() != bl.len() { return false }
+                for i in 0..al.len() {
+                    if !py_eq(al[i], bl[i]) { return false }
+                }
+                true
+            } else {
+                false
+            }
+        },
+        .Dict { keys: ak, vals: av } => {
+            if b is .Dict { keys: bk, vals: bv } {
+                if ak.len() != bk.len() { return false }
+                for i in 0..ak.len() {
+                    let .Some(bval) = dict_get(bk, bv, ak[i]) else { return false }
+                    if !py_eq(av[i], bval) { return false }
+                }
+                true
+            } else {
+                false
+            }
+        },
+        .JsonMod => b is .JsonMod,
+    }
+}
+
+priv fn dict_get(keys: Vec<str>, vals: Vec<PyVal>, key: str) -> Option<PyVal> {
+    let n: u64 = std.num.min<u64>(keys.len(), vals.len())
+    for i in 0..n {
+        if keys[i] == key { return .Some(vals[i].clone()) }
+    }
+    .None
+}
+
+priv fn dict_set(mut keys: Vec<str>, mut vals: Vec<PyVal>, key: str, move val: PyVal) {
+    let n: u64 = std.num.min<u64>(keys.len(), vals.len())
+    for i in 0..n {
+        if keys[i] == key {
+            vals[i] = move val
+            return
+        }
+    }
+    keys.push(key.clone())
+    vals.push(move val)
+}
+
+priv fn lookup_var(rt: Runtime, env: Map<str, PyVal>, name: str) -> Option<PyVal> {
+    if env.get_view(name) is .Some(v) { return .Some(v.to_owned()) }
+    if rt.globals.get_view(name) is .Some(v) { return .Some(v.to_owned()) }
+    .None
+}
+
+priv fn exec_block(
+    mut rt: Runtime,
+    stmts: Vec<u64>,
+    is_local: bool,
+) -> Flow fails { hub.util.HubError } {
+    let env: Map<str, PyVal> = Map.new()
+    exec_block_env(mut rt, stmts, mut env, is_local)?
+}
+
+priv fn exec_block_env(
+    mut rt: Runtime,
+    stmts: Vec<u64>,
+    mut env: Map<str, PyVal>,
+    is_local: bool,
+) -> Flow fails { hub.util.HubError } {
+    for sid in stmts {
+        rt.tick()?
+        let flow = exec_stmt(mut rt, sid, mut env, is_local)?
+        if !(flow is .Normal) { return flow }
+    }
+    .Normal
+}
+
+priv fn set_var(mut rt: Runtime, mut env: Map<str, PyVal>, is_local: bool, name: str, move val: PyVal) {
+    if is_local {
+        env.insert(name.clone(), move val)
+    } else {
+        rt.globals.insert(name.clone(), move val)
+    }
+}
+
+priv fn exec_stmt(
+    mut rt: Runtime,
+    sid: u64,
+    mut env: Map<str, PyVal>,
+    is_local: bool,
+) -> Flow fails { hub.util.HubError } {
+    let st = rt.prog.stmts[sid].clone()
+    match st {
+        .Pass => .Normal,
+        .Break => .Broke,
+        .Continue => .Continued,
+        .ExprStmt { expr } => {
+            // Support mutating method calls on local/global vars: xs.append(v), xs.extend(ys), d.update(o)
+            let ex = rt.prog.exprs[expr].clone()
+            if ex is .Call { func, args, .. } {
+                let fe = rt.prog.exprs[func].clone()
+                if fe is .Attr { obj, name: mname } && (mname == "append" || mname == "extend" || mname == "update") {
+                    let oe = rt.prog.exprs[obj].clone()
+                    if oe is .Var { name: vname } {
+                        let cur = lookup_var(rt, env, vname) ?? fail py_err("runtime", "Processor raised NameError.", .None, .None)
+                        let evaled: Vec<PyVal> = []
+                        for aid in args { evaled.push(eval_expr(mut rt, aid, env)?) }
+                        if mname == "append" && evaled.len() == 1 {
+                            let .List { items } = move cur else { fail py_err("runtime", "Processor raised AttributeError.", .None, .None) }
+                            let xs = items
+                            xs.push(evaled[0].clone())
+                            set_var(mut rt, mut env, is_local, vname, .List { items: xs })
+                            return .Normal
+                        }
+                        if mname == "extend" && evaled.len() == 1 {
+                            let .List { items } = move cur else { fail py_err("runtime", "Processor raised AttributeError.", .None, .None) }
+                            let xs = items
+                            for it in iter_to_vec(evaled[0].clone())? { xs.push(it.clone()) }
+                            set_var(mut rt, mut env, is_local, vname, .List { items: xs })
+                            return .Normal
+                        }
+                        if mname == "update" && evaled.len() == 1 {
+                            let .Dict { keys, vals } = move cur else { fail py_err("runtime", "Processor raised AttributeError.", .None, .None) }
+                            let .Dict { keys: rk, vals: rv } = evaled[0].clone() else { fail py_err("runtime", "Processor raised TypeError.", .None, .None) }
+                            let ks = keys
+                            let vs = vals
+                            for i in 0..rk.len() { dict_set(mut ks, mut vs, rk[i], rv[i].clone()) }
+                            set_var(mut rt, mut env, is_local, vname, .Dict { keys: ks, vals: vs })
+                            return .Normal
+                        }
+                    }
+                }
+            }
+            let _ = eval_expr(mut rt, expr, env)?
+            .Normal
+        },
+        .Return { val } => {
+            let rv: PyVal = match val {
+                .Some(eid) => eval_expr(mut rt, eid, env)?,
+                .None => PyVal.NoneVal,
+            }
+            .Returned { val: rv }
+        },
+        .Assign { name, val } => {
+            let v = eval_expr(mut rt, val, env)?
+            set_var(mut rt, mut env, is_local, name, move v)
+            .Normal
+        },
+        .TupleAssign { names, val } => {
+            let v = eval_expr(mut rt, val, env)?
+            let .List { items } = move v else {
+                fail py_err("runtime", "Processor raised ValueError.", .None, .None)
+            }
+            if items.len() != names.len() {
+                fail py_err("runtime", "Processor raised ValueError.", .None, .None)
+            }
+            for i in 0..names.len() {
+                set_var(mut rt, mut env, is_local, names[i], items[i].clone())
+            }
+            .Normal
+        },
+        .IndexAssign { obj, idx, val } => {
+            let new_v = eval_expr(mut rt, val, env)?
+            let idx_v = eval_expr(mut rt, idx, env)?
+            let obj_expr = rt.prog.exprs[obj].clone()
+            let .Var { name } = obj_expr else {
+                fail py_err("runtime", "Processor raised TypeError.", .None, .None)
+            }
+            let cur = lookup_var(rt, env, name) ?? fail py_err("runtime", "Processor raised NameError.", .None, .None)
+            let updated: PyVal = match move cur {
+                .Dict { keys, vals } => {
+                    let .Str { v: k } = idx_v else {
+                        fail py_err("runtime", "Processor raised TypeError.", .None, .None)
+                    }
+                    let ks = keys
+                    let vs = vals
+                    dict_set(mut ks, mut vs, k, move new_v)
+                    .Dict { keys: ks, vals: vs }
+                },
+                .List { items } => {
+                    let .Int { v: raw_i } = idx_v else {
+                        fail py_err("runtime", "Processor raised TypeError.", .None, .None)
+                    }
+                    let xs = items
+                    let pos = normalize_index(raw_i, xs.len())?
+                    xs[pos] = move new_v
+                    .List { items: xs }
+                },
+                _ => fail py_err("runtime", "Processor raised TypeError.", .None, .None),
+            }
+            set_var(mut rt, mut env, is_local, name, move updated)
+            .Normal
+        },
+        .AugAssign { name, op, val } => {
+            let cur = lookup_var(rt, env, name) ?? fail py_err("runtime", "Processor raised NameError.", .None, .None)
+            let rhs = eval_expr(mut rt, val, env)?
+            let res = eval_binop(op, cur, rhs)?
+            set_var(mut rt, mut env, is_local, name, move res)
+            .Normal
+        },
+        .If { branches, else_body } => {
+            for br in branches {
+                let cv = eval_expr(mut rt, br.0, env)?
+                if py_truthy(cv) {
+                    return exec_block_env(mut rt, br.1.clone(), mut env, is_local)?
+                }
+            }
+            if else_body.len() > 0 {
+                return exec_block_env(mut rt, else_body, mut env, is_local)?
+            }
+            .Normal
+        },
+        .For { targets, iter, body } => {
+            let iv = eval_expr(mut rt, iter, env)?
+            let items: Vec<PyVal> = iter_to_vec(iv)?
+            for item in items {
+                rt.tick()?
+                if targets.len() == 1 {
+                    set_var(mut rt, mut env, is_local, targets[0], item.clone())
+                } else {
+                    let .List { items: parts } = item.clone() else {
+                        fail py_err("runtime", "Processor raised ValueError.", .None, .None)
+                    }
+                    if parts.len() != targets.len() {
+                        fail py_err("runtime", "Processor raised ValueError.", .None, .None)
+                    }
+                    for ti in 0..targets.len() {
+                        set_var(mut rt, mut env, is_local, targets[ti], parts[ti].clone())
+                    }
+                }
+                let fl = exec_block_env(mut rt, body.clone(), mut env, is_local)?
+                match fl {
+                    .Normal | .Continued => {},
+                    .Broke => break,
+                    .Returned { val: rv } => return .Returned { val: rv },
+                }
+            }
+            .Normal
+        },
+        .While { cond, body } => {
+            loop {
+                rt.tick()?
+                let cv = eval_expr(mut rt, cond, env)?
+                if !py_truthy(cv) { break }
+                let fl = exec_block_env(mut rt, body.clone(), mut env, is_local)?
+                match fl {
+                    .Normal | .Continued => {},
+                    .Broke => break,
+                    .Returned { val: rv } => return .Returned { val: rv },
+                }
+            }
+            .Normal
+        },
+        .FuncDef { name, .. } => {
+            rt.funcs.insert(name.clone(), sid)
+            .Normal
+        },
+        .ImportJson { alias } => {
+            set_var(mut rt, mut env, is_local, alias, .JsonMod)
+            .Normal
+        },
+        .Raise { msg } => {
+            let detail = match msg {
+                .Some(eid) => {
+                    let _ = try eval_expr(mut rt, eid, env)
+                    "Processor raised Exception."
+                },
+                .None => "Processor raised Exception.",
+            }
+            fail py_err("runtime", detail, .None, .None)
+        },
+        .TryExcept { try_body, except_body } => {
+            let res: Result<Flow, hub.util.HubError> = try exec_block_env(mut rt, try_body, mut env, is_local)
+            match res {
+                .Ok(fl) => fl,
+                .Err(err) => {
+                    if err.detail.contains("resource limit") {
+                        fail err
+                    }
+                    exec_block_env(mut rt, except_body, mut env, is_local)?
+                },
+            }
+        },
+    }
+}
+
+priv fn call_user_fn(mut rt: Runtime, fn_stmt_id: u64, args: Vec<PyVal>) -> PyVal fails { hub.util.HubError } {
+    if rt.depth >= MAX_CALL_DEPTH {
+        fail py_err("resource_limit", "Processor exceeded its execution resource limit.", .None, .None)
+    }
+    let st = rt.prog.stmts[fn_stmt_id].clone()
+    let .FuncDef { params, body, .. } = st else {
+        fail py_err("runtime", "Processor raised TypeError.", .None, .None)
+    }
+    rt.depth += 1
+    defer { rt.depth -= 1 }
+    let local: Map<str, PyVal> = Map.new()
+    for i in 0..params.len() {
+        if i < args.len() {
+            local.insert(params[i].name.clone(), args[i].clone())
+        } else if params[i].default_expr is .Some(deid) {
+            let dv = eval_expr(mut rt, deid, local)?
+            local.insert(params[i].name.clone(), move dv)
+        } else {
+            fail py_err("runtime", "Processor raised TypeError.", .None, .None)
+        }
+    }
+    let fl = exec_block_env(mut rt, body, mut local, true)?
+    match fl {
+        .Returned { val } => val,
+        _ => .NoneVal,
+    }
+}
+
+priv fn iter_to_vec(v: PyVal) -> Vec<PyVal> fails { hub.util.HubError } {
+    match v {
+        .List { items } => items.clone(),
+        .Dict { keys, .. } => {
+            let out: Vec<PyVal> = []
+            for k in keys { out.push(.Str { v: k.clone() }) }
+            out
+        },
+        .Str { v: s } => {
+            let out: Vec<PyVal> = []
+            for i in 0..s.len() {
+                if s.is_char_boundary(i) {
+                    let dec = std.text.decode_char(s, i)
+                    let end = i + dec.len
+                    let ch: view str = s[i..end]
+                    out.push(.Str { v: ch.to_owned() })
+                }
+            }
+            out
+        },
+        _ => fail py_err("runtime", "Processor raised TypeError.", .None, .None),
+    }
+}
+
+priv fn normalize_index(idx: i64, len: u64) -> u64 fails { hub.util.HubError } {
+    let actual: i64 = if idx < 0 { len.to_i64() + idx } else { idx }
+    if actual < 0 || actual >= len.to_i64() {
+        fail py_err("runtime", "Processor raised IndexError.", .None, .None)
+    }
+    actual.to_u64()
+}
+
+priv fn eval_expr(mut rt: Runtime, eid: u64, env: Map<str, PyVal>) -> PyVal fails { hub.util.HubError } {
+    rt.tick()?
+    let e = rt.prog.exprs[eid].clone()
+    match e {
+        .NoneLit => .NoneVal,
+        .BoolLit { v } => .Bool { v },
+        .IntLit { v } => .Int { v },
+        .FloatLit { v } => .Float { v },
+        .StrLit { v } => .Str { v },
+        .FStr { raw } => eval_fstring(mut rt, raw, env)?,
+        .Var { name } => {
+            if lookup_var(rt, env, name) is .Some(v) { return v }
+            if name == "str" || name == "int" || name == "float" || name == "bool" || name == "list" || name == "dict" || name == "tuple" || name == "set" {
+                return .Str { v: "__py_type__:$name" }
+            }
+            fail py_err("runtime", "Processor raised NameError.", .None, .None)
+        },
+        .ListLit { items } => {
+            let out: Vec<PyVal> = []
+            for item_id in items {
+                out.push(eval_expr(mut rt, item_id, env)?)
+            }
+            .List { items: out }
+        },
+        .DictLit { keys, vals } => {
+            let ks: Vec<str> = []
+            let vs: Vec<PyVal> = []
+            for i in 0..keys.len() {
+                let kv = eval_expr(mut rt, keys[i], env)?
+                let .Str { v: ks_item } = kv else {
+                    fail py_err("runtime", "Processor raised TypeError: dict keys must be strings.", .None, .None)
+                }
+                let vv = eval_expr(mut rt, vals[i], env)?
+                dict_set(mut ks, mut vs, ks_item, move vv)
+            }
+            .Dict { keys: ks, vals: vs }
+        },
+        .ListComp { elt, target, iter, cond } => {
+            let iv = eval_expr(mut rt, iter, env)?
+            let items = iter_to_vec(iv)?
+            let out: Vec<PyVal> = []
+            let comp_env = env.clone()
+            for item in items {
+                rt.tick()?
+                comp_env.insert(target.clone(), item.clone())
+                let keep: bool = match cond {
+                    .Some(cid) => py_truthy(eval_expr(mut rt, cid, comp_env)?),
+                    .None => true,
+                }
+                if keep {
+                    out.push(eval_expr(mut rt, elt, comp_env)?)
+                }
+            }
+            .List { items: out }
+        },
+        .DictComp { key_e, val_e, target, iter, cond } => {
+            let iv = eval_expr(mut rt, iter, env)?
+            let items = iter_to_vec(iv)?
+            let ks: Vec<str> = []
+            let vs: Vec<PyVal> = []
+            let comp_env = env.clone()
+            for item in items {
+                rt.tick()?
+                comp_env.insert(target.clone(), item.clone())
+                let keep: bool = match cond {
+                    .Some(cid) => py_truthy(eval_expr(mut rt, cid, comp_env)?),
+                    .None => true,
+                }
+                if keep {
+                    let kv = eval_expr(mut rt, key_e, comp_env)?
+                    let .Str { v: kstr } = kv else {
+                        fail py_err("runtime", "Processor raised TypeError.", .None, .None)
+                    }
+                    let vv = eval_expr(mut rt, val_e, comp_env)?
+                    dict_set(mut ks, mut vs, kstr, move vv)
+                }
+            }
+            .Dict { keys: ks, vals: vs }
+        },
+        .Unary { op, arg } => {
+            let av = eval_expr(mut rt, arg, env)?
+            if op == "not" { return .Bool { v: !py_truthy(av) } }
+            if op == "-" {
+                match av {
+                    .Int { v } => return .Int { v: -v },
+                    .Float { v } => return .Float { v: -v },
+                    .Bool { v } => return .Int { v: if v { -1 } else { 0 } },
+                    _ => fail py_err("runtime", "Processor raised TypeError.", .None, .None),
+                }
+            }
+            av
+        },
+        .Binary { op, left, right } => {
+            if op == "and" {
+                let lv = eval_expr(mut rt, left, env)?
+                if !py_truthy(lv) { return lv }
+                return eval_expr(mut rt, right, env)?
+            }
+            if op == "or" {
+                let lv = eval_expr(mut rt, left, env)?
+                if py_truthy(lv) { return lv }
+                return eval_expr(mut rt, right, env)?
+            }
+            let lv = eval_expr(mut rt, left, env)?
+            let rv = eval_expr(mut rt, right, env)?
+            eval_binop(op, lv, rv)?
+        },
+        .IfExpr { cond, then_e, else_e } => {
+            let cv = eval_expr(mut rt, cond, env)?
+            if py_truthy(cv) {
+                eval_expr(mut rt, then_e, env)?
+            } else {
+                eval_expr(mut rt, else_e, env)?
+            }
+        },
+        .Attr { obj, name } => {
+            let ov = eval_expr(mut rt, obj, env)?
+            let _ = ov
+            fail py_err("runtime", "Processor raised AttributeError: '$name'.", .None, .None)
+        },
+        .Index { obj, idx } => {
+            let ov = eval_expr(mut rt, obj, env)?
+            let iv = eval_expr(mut rt, idx, env)?
+            match ov {
+                .Dict { keys, vals } => {
+                    let .Str { v: k } = iv else {
+                        fail py_err("runtime", "Processor raised KeyError.", .None, .None)
+                    }
+                    dict_get(keys, vals, k) ?? fail py_err("runtime", "Processor raised KeyError.", .None, .None)
+                },
+                .List { items } => {
+                    let .Int { v: raw_i } = iv else {
+                        fail py_err("runtime", "Processor raised TypeError.", .None, .None)
+                    }
+                    let pos = normalize_index(raw_i, items.len())?
+                    items[pos].clone()
+                },
+                .Str { v: s } => {
+                    let .Int { v: raw_i } = iv else {
+                        fail py_err("runtime", "Processor raised TypeError.", .None, .None)
+                    }
+                    let chars = str_chars_vec(s)
+                    let pos = normalize_index(raw_i, chars.len())?
+                    .Str { v: chars[pos].clone() }
+                },
+                _ => fail py_err("runtime", "Processor raised TypeError.", .None, .None),
+            }
+        },
+        .Slice { obj, start, stop } => {
+            let ov = eval_expr(mut rt, obj, env)?
+            let s_opt: Option<i64> = match start {
+                .Some(sid) => {
+                    let v = eval_expr(mut rt, sid, env)?
+                    match v {
+                        .Int { v: n } => .Some(n),
+                        .NoneVal => .None,
+                        _ => fail py_err("runtime", "Processor raised TypeError.", .None, .None),
+                    }
+                },
+                .None => .None,
+            }
+            let e_opt: Option<i64> = match stop {
+                .Some(eid2) => {
+                    let v = eval_expr(mut rt, eid2, env)?
+                    match v {
+                        .Int { v: n } => .Some(n),
+                        .NoneVal => .None,
+                        _ => fail py_err("runtime", "Processor raised TypeError.", .None, .None),
+                    }
+                },
+                .None => .None,
+            }
+            match ov {
+                .List { items } => {
+                    let (lo, hi) = clamp_slice(s_opt, e_opt, items.len())
+                    let out: Vec<PyVal> = []
+                    for i in lo..hi { out.push(items[i].clone()) }
+                    .List { items: out }
+                },
+                .Str { v: s } => {
+                    let chars = str_chars_vec(s)
+                    let (lo, hi) = clamp_slice(s_opt, e_opt, chars.len())
+                    let out: str = ""
+                    for i in lo..hi { out.push(chars[i]) }
+                    .Str { v: out }
+                },
+                _ => fail py_err("runtime", "Processor raised TypeError.", .None, .None),
+            }
+        },
+        .Call { func, args, kw_names, kw_vals } => {
+            eval_call(mut rt, func, args, kw_names, kw_vals, env)?
+        },
+    }
+}
+
+priv fn clamp_slice(start: Option<i64>, stop: Option<i64>, len: u64) -> (u64, u64) {
+    let n: i64 = len.to_i64()
+    let lo: i64 = match start {
+        .Some(v) => {
+            let x = if v < 0 { n + v } else { v }
+            if x < 0 { 0 } else if x > n { n } else { x }
+        },
+        .None => 0,
+    }
+    let hi: i64 = match stop {
+        .Some(v) => {
+            let x = if v < 0 { n + v } else { v }
+            if x < 0 { 0 } else if x > n { n } else { x }
+        },
+        .None => n,
+    }
+    if hi < lo { (lo.to_u64(), lo.to_u64()) } else { (lo.to_u64(), hi.to_u64()) }
+}
+
+priv fn str_chars_vec(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while i < s.len() {
+        let dec = std.text.decode_char(s, i)
+        let step: u64 = if dec.len == 0 { 1 } else { dec.len }
+        let end = std.num.min<u64>(i + step, s.len())
+        let ch: view str = s[i..end]
+        out.push(ch.to_owned())
+        i = end
+    }
+    out
+}
+
+priv fn eval_fstring(mut rt: Runtime, raw: str, env: Map<str, PyVal>) -> PyVal fails { hub.util.HubError } {
+    let bytes: [u8] = raw
+    let n: u64 = bytes.len()
+    let i: u64 = 0
+    let out = std.bytes.Bytes.new()
+    while i < n {
+        if bytes[i] == '{' {
+            if i + 1 < n && bytes[i + 1] == '{' {
+                out.push_byte('{')
+                i += 2
+                continue
+            }
+            let depth: u64 = 1
+            let start = i + 1
+            i += 1
+            while i < n && depth > 0 {
+                if bytes[i] == '{' { depth += 1 }
+                else if bytes[i] == '}' { depth -= 1 }
+                i += 1
+            }
+            if depth != 0 {
+                fail py_err("syntax", "Processor source contains invalid Python syntax.", .None, .None)
+            }
+            let expr_str: str = (std.bytes.to_str(bytes[start..(i - 1)]) ?? "").trim()
+            // Strip optional format spec after top-level ':'
+            let clean_expr = strip_fstr_format(expr_str)
+            let sub_prog = parse_program(clean_expr)?
+            if sub_prog.body.len() == 1 {
+                if sub_prog.stmts[sub_prog.body[0]] is .ExprStmt { expr: sub_eid } {
+                    let sub_rt = Runtime {
+                        prog: sub_prog,
+                        steps: rt.steps,
+                        depth: rt.depth + 1,
+                        globals: rt.globals.clone(),
+                        funcs: rt.funcs.clone(),
+                    }
+                    let val = eval_expr(mut sub_rt, sub_eid, env)?
+                    rt.steps = sub_rt.steps
+                    out.push_str(py_str_repr(val))
+                }
+            }
+        } else if bytes[i] == '}' && i + 1 < n && bytes[i + 1] == '}' {
+            out.push_byte('}')
+            i += 2
+        } else {
+            out.push_byte(bytes[i])
+            i += 1
+        }
+    }
+    .Str { v: out.to_str() ?? "" }
+}
+
+priv fn strip_fstr_format(s: str) -> str {
+    let bytes: [u8] = s
+    let depth: u64 = 0
+    for i in 0..bytes.len() {
+        let c: u8 = bytes[i]
+        if c == '(' || c == '[' || c == '{' { depth += 1 }
+        else if (c == ')' || c == ']' || c == '}') && depth > 0 { depth -= 1 }
+        else if c == ':' && depth == 0 {
+            let head: view str = s[..i]
+            return head.to_owned()
+        }
+    }
+    s.clone()
+}
+
+priv fn eval_binop(op: str, l: PyVal, r: PyVal) -> PyVal fails { hub.util.HubError } {
+    if op == "==" { return .Bool { v: py_eq(l, r) } }
+    if op == "!=" { return .Bool { v: !py_eq(l, r) } }
+    if op == "is" {
+        return .Bool {
+            v: match l {
+                .NoneVal => r is .NoneVal,
+                .Bool { v: a } => if r is .Bool { v: b } { a == b } else { false },
+                _ => py_eq(l, r),
+            },
+        }
+    }
+    if op == "is not" {
+        let eq = match l {
+            .NoneVal => r is .NoneVal,
+            .Bool { v: a } => if r is .Bool { v: b } { a == b } else { false },
+            _ => py_eq(l, r),
+        }
+        return .Bool { v: !eq }
+    }
+    if op == "in" || op == "not in" {
+        let found: bool = match r {
+            .Str { v: hay } => {
+                let .Str { v: needle } = l else {
+                    fail py_err("runtime", "Processor raised TypeError.", .None, .None)
+                }
+                hay.contains(needle)
+            },
+            .List { items } => {
+                let hit: bool = false
+                for item in items {
+                    if py_eq(l, item) { hit = true; break }
+                }
+                hit
+            },
+            .Dict { keys, .. } => {
+                if l is .Str { v: k } {
+                    let hit: bool = false
+                    for dk in keys {
+                        if dk == k { hit = true; break }
+                    }
+                    hit
+                } else {
+                    false
+                }
+            },
+            _ => fail py_err("runtime", "Processor raised TypeError.", .None, .None),
+        }
+        return .Bool { v: if op == "in" { found } else { !found } }
+    }
+    if op == "<" || op == "<=" || op == ">" || op == ">=" {
+        if py_to_f64(l) is .Some(a) && py_to_f64(r) is .Some(b) {
+            let res: bool = if op == "<" { a < b }
+                else if op == "<=" { a <= b }
+                else if op == ">" { a > b }
+                else { a >= b }
+            return .Bool { v: res }
+        }
+        if l is .Str { v: a } && r is .Str { v: b } {
+            let c = a.cmp(b)
+            let res: bool = if op == "<" { c is .Less }
+                else if op == "<=" { !(c is .Greater) }
+                else if op == ">" { c is .Greater }
+                else { !(c is .Less) }
+            return .Bool { v: res }
+        }
+        fail py_err("runtime", "Processor raised TypeError.", .None, .None)
+    }
+    if op == "+" {
+        if l is .Str { v: a } && r is .Str { v: b } {
+            let out: str = a.clone()
+            out.push(b)
+            return .Str { v: out }
+        }
+        if l is .List { items: a } && r is .List { items: b } {
+            let out = a.clone()
+            for x in b { out.push(x.clone()) }
+            return .List { items: out }
+        }
+        if l is .Int { v: a } && r is .Int { v: b } { return .Int { v: a + b } }
+        if py_to_f64(l) is .Some(a) && py_to_f64(r) is .Some(b) { return .Float { v: a + b } }
+        fail py_err("runtime", "Processor raised TypeError.", .None, .None)
+    }
+    if op == "-" {
+        if l is .Int { v: a } && r is .Int { v: b } { return .Int { v: a - b } }
+        if py_to_f64(l) is .Some(a) && py_to_f64(r) is .Some(b) { return .Float { v: a - b } }
+        fail py_err("runtime", "Processor raised TypeError.", .None, .None)
+    }
+    if op == "*" {
+        if l is .Int { v: a } && r is .Int { v: b } { return .Int { v: a * b } }
+        if py_to_f64(l) is .Some(a) && py_to_f64(r) is .Some(b) { return .Float { v: a * b } }
+        if l is .Str { v: s } && r is .Int { v: n } {
+            let out: str = ""
+            if n > 0 {
+                let cap: u64 = std.num.min<u64>(n.to_u64(), 10000)
+                for _ in 0..cap { out.push(s) }
+            }
+            return .Str { v: out }
+        }
+        fail py_err("runtime", "Processor raised TypeError.", .None, .None)
+    }
+    if op == "/" {
+        if py_to_f64(l) is .Some(a) && py_to_f64(r) is .Some(b) {
+            if b == 0.0 { fail py_err("runtime", "Processor raised ZeroDivisionError.", .None, .None) }
+            return .Float { v: a / b }
+        }
+        fail py_err("runtime", "Processor raised TypeError.", .None, .None)
+    }
+    if op == "//" {
+        if l is .Int { v: a } && r is .Int { v: b } {
+            if b == 0 { fail py_err("runtime", "Processor raised ZeroDivisionError.", .None, .None) }
+            return .Int { v: std.i64.div_floor(a, b) }
+        }
+        if py_to_f64(l) is .Some(a) && py_to_f64(r) is .Some(b) {
+            if b == 0.0 { fail py_err("runtime", "Processor raised ZeroDivisionError.", .None, .None) }
+            return .Float { v: std.f64.floor(a / b) }
+        }
+        fail py_err("runtime", "Processor raised TypeError.", .None, .None)
+    }
+    if op == "%" {
+        if l is .Int { v: a } && r is .Int { v: b } {
+            if b == 0 { fail py_err("runtime", "Processor raised ZeroDivisionError.", .None, .None) }
+            let rem = a % b
+            let py_rem = if rem != 0 && ((rem < 0) != (b < 0)) { rem + b } else { rem }
+            return .Int { v: py_rem }
+        }
+        fail py_err("runtime", "Processor raised TypeError.", .None, .None)
+    }
+    if op == "**" {
+        if py_to_f64(l) is .Some(a) && py_to_f64(r) is .Some(b) {
+            let p = std.f64.pow(a, b)
+            if l is .Int { .. } && r is .Int { v: bi } && bi >= 0 && std.f64.is_finite(p) {
+                return .Int { v: p.to_i64() }
+            }
+            return .Float { v: p }
+        }
+        fail py_err("runtime", "Processor raised TypeError.", .None, .None)
+    }
+    if op == "|" {
+        if l is .Dict { keys: lk, vals: lv } && r is .Dict { keys: rk, vals: rv } {
+            let ks = lk.clone()
+            let vs = lv.clone()
+            for i in 0..rk.len() {
+                dict_set(mut ks, mut vs, rk[i], rv[i].clone())
+            }
+            return .Dict { keys: ks, vals: vs }
+        }
+    }
+    fail py_err("runtime", "Processor raised TypeError.", .None, .None)
+}
+
+priv fn eval_call(
+    mut rt: Runtime,
+    func_eid: u64,
+    arg_ids: Vec<u64>,
+    kw_names: Vec<str>,
+    kw_vals: Vec<u64>,
+    env: Map<str, PyVal>,
+) -> PyVal fails { hub.util.HubError } {
+    let args: Vec<PyVal> = []
+    for aid in arg_ids {
+        args.push(eval_expr(mut rt, aid, env)?)
+    }
+    let kwargs: Map<str, PyVal> = Map.new()
+    for i in 0..kw_names.len() {
+        let kv = eval_expr(mut rt, kw_vals[i], env)?
+        kwargs.insert(kw_names[i].clone(), move kv)
+    }
+
+    let fe = rt.prog.exprs[func_eid].clone()
+    match fe {
+        .Attr { obj, name } => {
+            let ov = eval_expr(mut rt, obj, env)?
+            eval_method(ov, name, args, kwargs)?
+        },
+        .Var { name } => {
+            if rt.funcs.lookup(name) is .Some(fn_sid) {
+                return call_user_fn(mut rt, fn_sid, args)?
+            }
+            eval_builtin(name, args, kwargs)?
+        },
+        _ => fail py_err("runtime", "Processor raised TypeError.", .None, .None),
+    }
+}
+
+priv fn eval_method(
+    obj: PyVal,
+    name: str,
+    args: Vec<PyVal>,
+    kwargs: Map<str, PyVal>,
+) -> PyVal fails { hub.util.HubError } {
+    let _ = kwargs
+    match obj {
+        .JsonMod => {
+            if name == "loads" {
+                if args.len() < 1 { fail py_err("runtime", "Processor raised TypeError.", .None, .None) }
+                let .Str { v: s } = args[0].clone() else {
+                    fail py_err("runtime", "Processor raised TypeError.", .None, .None)
+                }
+                let j = try {
+                    std.json.Value.parse(s)?
+                } catch {
+                    std.json.Bad { .. } => fail py_err("runtime", "Processor raised JSONDecodeError.", .None, .None),
+                }
+                return json_to_py(j)
+            }
+            if name == "dumps" {
+                if args.len() < 1 { fail py_err("runtime", "Processor raised TypeError.", .None, .None) }
+                let j = py_to_json(args[0].clone())?
+                return .Str { v: j.encode() }
+            }
+            fail py_err("runtime", "Processor raised AttributeError.", .None, .None)
+        },
+        .Dict { keys, vals } => {
+            if name == "get" {
+                if args.len() < 1 { fail py_err("runtime", "Processor raised TypeError.", .None, .None) }
+                let .Str { v: k } = args[0].clone() else {
+                    return if args.len() >= 2 { args[1].clone() } else { .NoneVal }
+                }
+                match dict_get(keys, vals, k) {
+                    .Some(v) => return v,
+                    .None => return if args.len() >= 2 { args[1].clone() } else { .NoneVal },
+                }
+            }
+            if name == "keys" {
+                let out: Vec<PyVal> = []
+                for k in keys { out.push(.Str { v: k.clone() }) }
+                return .List { items: out }
+            }
+            if name == "values" {
+                return .List { items: vals.clone() }
+            }
+            if name == "items" {
+                let out: Vec<PyVal> = []
+                let n: u64 = std.num.min<u64>(keys.len(), vals.len())
+                for i in 0..n {
+                    out.push(.List { items: [.Str { v: keys[i].clone() }, vals[i].clone()] })
+                }
+                return .List { items: out }
+            }
+            if name == "copy" {
+                return .Dict { keys: keys.clone(), vals: vals.clone() }
+            }
+            fail py_err("runtime", "Processor raised AttributeError.", .None, .None)
+        },
+        .Str { v: s } => {
+            if name == "strip" {
+                if args.len() == 0 { return .Str { v: s.trim() } }
+                let .Str { v: chars } = args[0].clone() else { fail py_err("runtime", "Processor raised TypeError.", .None, .None) }
+                return .Str { v: str_strip_chars(s, chars, true, true) }
+            }
+            if name == "lstrip" {
+                let chars = if args.len() >= 1 && args[0] is .Str { v: cs } { cs.clone() } else { " \t\r\n" }
+                return .Str { v: str_strip_chars(s, chars, true, false) }
+            }
+            if name == "rstrip" {
+                let chars = if args.len() >= 1 && args[0] is .Str { v: cs } { cs.clone() } else { " \t\r\n" }
+                return .Str { v: str_strip_chars(s, chars, false, true) }
+            }
+            if name == "lower" { return .Str { v: hub.util.ascii_lower(s) } }
+            if name == "upper" { return .Str { v: hub.util.ascii_upper(s) } }
+            if name == "startswith" {
+                if args.len() != 1 { fail py_err("runtime", "Processor raised TypeError.", .None, .None) }
+                let .Str { v: pfx } = args[0].clone() else { fail py_err("runtime", "Processor raised TypeError.", .None, .None) }
+                return .Bool { v: s.starts_with(pfx) }
+            }
+            if name == "endswith" {
+                if args.len() != 1 { fail py_err("runtime", "Processor raised TypeError.", .None, .None) }
+                let .Str { v: sfx } = args[0].clone() else { fail py_err("runtime", "Processor raised TypeError.", .None, .None) }
+                return .Bool { v: s.ends_with(sfx) }
+            }
+            if name == "replace" {
+                if args.len() < 2 { fail py_err("runtime", "Processor raised TypeError.", .None, .None) }
+                let .Str { v: old } = args[0].clone() else { fail py_err("runtime", "Processor raised TypeError.", .None, .None) }
+                let .Str { v: rep } = args[1].clone() else { fail py_err("runtime", "Processor raised TypeError.", .None, .None) }
+                return .Str { v: s.replace(old, rep) }
+            }
+            if name == "split" {
+                let out: Vec<PyVal> = []
+                if args.len() == 0 || args[0] is .NoneVal {
+                    let parts = split_whitespace(s)
+                    for part in parts { out.push(.Str { v: part.clone() }) }
+                    return .List { items: out }
+                }
+                let .Str { v: sep } = args[0].clone() else { fail py_err("runtime", "Processor raised TypeError.", .None, .None) }
+                let parts = s.split(sep)
+                for part in parts { out.push(.Str { v: part.clone() }) }
+                return .List { items: out }
+            }
+            if name == "splitlines" {
+                let out: Vec<PyVal> = []
+                for ln in s.lines() { out.push(.Str { v: ln.clone() }) }
+                return .List { items: out }
+            }
+            if name == "join" {
+                if args.len() != 1 { fail py_err("runtime", "Processor raised TypeError.", .None, .None) }
+                let parts = iter_to_vec(args[0].clone())?
+                let strs: Vec<str> = []
+                for p in parts {
+                    let .Str { v: ps } = p else { fail py_err("runtime", "Processor raised TypeError.", .None, .None) }
+                    strs.push(ps.clone())
+                }
+                return .Str { v: std.text.join(strs, s) }
+            }
+            if name == "find" {
+                if args.len() < 1 { fail py_err("runtime", "Processor raised TypeError.", .None, .None) }
+                let .Str { v: sub } = args[0].clone() else { fail py_err("runtime", "Processor raised TypeError.", .None, .None) }
+                let pos: i64 = try { s.find(sub)?.to_i64() } catch { NotFound {} => -1 }
+                return .Int { v: pos }
+            }
+            if name == "isdigit" {
+                if s.len() == 0 { return .Bool { v: false } }
+                for i in 0..s.len() {
+                    let b: u8 = s.byte(i)
+                    if b < '0' || b > '9' { return .Bool { v: false } }
+                }
+                return .Bool { v: true }
+            }
+            fail py_err("runtime", "Processor raised AttributeError.", .None, .None)
+        },
+        .List { items } => {
+            if name == "copy" { return .List { items: items.clone() } }
+            fail py_err("runtime", "Processor raised AttributeError.", .None, .None)
+        },
+        _ => fail py_err("runtime", "Processor raised AttributeError.", .None, .None),
+    }
+}
+
+priv fn str_strip_chars(s: str, chars: str, left: bool, right: bool) -> str {
+    let bytes: [u8] = s
+    let lo: u64 = 0
+    let hi: u64 = bytes.len()
+    if left {
+        while lo < hi && contains_byte(chars, bytes[lo]) { lo += 1 }
+    }
+    if right {
+        while hi > lo && contains_byte(chars, bytes[hi - 1]) { hi -= 1 }
+    }
+    let slice: view str = s[lo..hi]
+    slice.to_owned()
+}
+
+priv fn contains_byte(s: str, b: u8) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == b { return true }
+    }
+    false
+}
+
+priv fn split_whitespace(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
+    let i: u64 = 0
+    while i < n {
+        while i < n && (bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == '\n' || bytes[i] == '\r') { i += 1 }
+        if i >= n { break }
+        let start = i
+        while i < n && bytes[i] != ' ' && bytes[i] != '\t' && bytes[i] != '\n' && bytes[i] != '\r' { i += 1 }
+        let part: view str = s[start..i]
+        out.push(part.to_owned())
+    }
+    out
+}
+
+priv fn eval_builtin(
+    name: str,
+    args: Vec<PyVal>,
+    kwargs: Map<str, PyVal>,
+) -> PyVal fails { hub.util.HubError } {
+    let _ = kwargs
+    if name == "int" {
+        if args.len() == 0 { return .Int { v: 0 } }
+        match args[0].clone() {
+            .Int { v } => return .Int { v },
+            .Bool { v } => return .Int { v: if v { 1 } else { 0 } },
+            .Float { v } => return .Int { v: v.to_i64() },
+            .Str { v } => {
+                let parsed = try { std.num.parse_i64(v.trim())? } catch { _ => fail py_err("runtime", "Processor raised ValueError.", .None, .None) }
+                return .Int { v: parsed }
+            },
+            _ => fail py_err("runtime", "Processor raised TypeError.", .None, .None),
+        }
+    }
+    if name == "float" {
+        if args.len() == 0 { return .Float { v: 0.0 } }
+        match args[0].clone() {
+            .Float { v } => return .Float { v },
+            .Int { v } => return .Float { v: v.to_f64() },
+            .Bool { v } => return .Float { v: if v { 1.0 } else { 0.0 } },
+            .Str { v } => {
+                let parsed = try { std.num.parse_f64(v.trim())? } catch { _ => fail py_err("runtime", "Processor raised ValueError.", .None, .None) }
+                return .Float { v: parsed }
+            },
+            _ => fail py_err("runtime", "Processor raised TypeError.", .None, .None),
+        }
+    }
+    if name == "str" {
+        if args.len() == 0 { return .Str { v: "" } }
+        return .Str { v: py_str_repr(args[0].clone()) }
+    }
+    if name == "bool" {
+        if args.len() == 0 { return .Bool { v: false } }
+        return .Bool { v: py_truthy(args[0].clone()) }
+    }
+    if name == "len" {
+        if args.len() != 1 { fail py_err("runtime", "Processor raised TypeError.", .None, .None) }
+        match args[0].clone() {
+            .Str { v } => {
+                let c: i64 = 0
+                for _ in v.chars() { c += 1 }
+                return .Int { v: c }
+            },
+            .List { items } => return .Int { v: items.len().to_i64() },
+            .Dict { keys, .. } => return .Int { v: keys.len().to_i64() },
+            _ => fail py_err("runtime", "Processor raised TypeError.", .None, .None),
+        }
+    }
+    if name == "abs" {
+        if args.len() != 1 { fail py_err("runtime", "Processor raised TypeError.", .None, .None) }
+        match args[0].clone() {
+            .Int { v } => return .Int { v: if v < 0 { -v } else { v } },
+            .Float { v } => return .Float { v: if v < 0.0 { -v } else { v } },
+            _ => fail py_err("runtime", "Processor raised TypeError.", .None, .None),
+        }
+    }
+    if name == "round" {
+        if args.len() < 1 { fail py_err("runtime", "Processor raised TypeError.", .None, .None) }
+        let .Some(f) = py_to_f64(args[0].clone()) else { fail py_err("runtime", "Processor raised TypeError.", .None, .None) }
+        if args.len() == 1 {
+            return .Int { v: std.f64.round(f).to_i64() }
+        }
+        let .Int { v: digits } = args[1].clone() else { fail py_err("runtime", "Processor raised TypeError.", .None, .None) }
+        let factor = std.f64.pow(10.0, digits.to_f64())
+        return .Float { v: std.f64.round(f * factor) / factor }
+    }
+    if name == "min" || name == "max" {
+        let items: Vec<PyVal> = if args.len() == 1 {
+            iter_to_vec(args[0].clone())?
+        } else {
+            args
+        }
+        if items.len() == 0 { fail py_err("runtime", "Processor raised ValueError.", .None, .None) }
+        let best = items[0].clone()
+        for i in 1..items.len() {
+            let cmp_op = if name == "min" { "<" } else { ">" }
+            if eval_binop(cmp_op, items[i].clone(), best.clone())? is .Bool { v: true } {
+                best = items[i].clone()
+            }
+        }
+        return best
+    }
+    if name == "sum" {
+        if args.len() < 1 { fail py_err("runtime", "Processor raised TypeError.", .None, .None) }
+        let items = iter_to_vec(args[0].clone())?
+        let acc: PyVal = if args.len() >= 2 { args[1].clone() } else { .Int { v: 0 } }
+        for item in items {
+            acc = eval_binop("+", acc, item)?
+        }
+        return acc
+    }
+    if name == "any" {
+        if args.len() != 1 { fail py_err("runtime", "Processor raised TypeError.", .None, .None) }
+        for item in iter_to_vec(args[0].clone())? {
+            if py_truthy(item) { return .Bool { v: true } }
+        }
+        return .Bool { v: false }
+    }
+    if name == "all" {
+        if args.len() != 1 { fail py_err("runtime", "Processor raised TypeError.", .None, .None) }
+        for item in iter_to_vec(args[0].clone())? {
+            if !py_truthy(item) { return .Bool { v: false } }
+        }
+        return .Bool { v: true }
+    }
+    if name == "range" {
+        let start: i64 = 0
+        let stop: i64 = 0
+        let step: i64 = 1
+        if args.len() == 1 {
+            let .Int { v } = args[0].clone() else { fail py_err("runtime", "Processor raised TypeError.", .None, .None) }
+            stop = v
+        } else if args.len() >= 2 {
+            let .Int { v: a } = args[0].clone() else { fail py_err("runtime", "Processor raised TypeError.", .None, .None) }
+            let .Int { v: b } = args[1].clone() else { fail py_err("runtime", "Processor raised TypeError.", .None, .None) }
+            start = a
+            stop = b
+            if args.len() >= 3 {
+                let .Int { v: c } = args[2].clone() else { fail py_err("runtime", "Processor raised TypeError.", .None, .None) }
+                step = c
+            }
+        } else {
+            fail py_err("runtime", "Processor raised TypeError.", .None, .None)
+        }
+        if step == 0 { fail py_err("runtime", "Processor raised ValueError.", .None, .None) }
+        let out: Vec<PyVal> = []
+        let cur = start
+        while (step > 0 && cur < stop) || (step < 0 && cur > stop) {
+            if out.len() >= 100_000 { fail py_err("resource_limit", "Processor exceeded its execution resource limit.", .None, .None) }
+            out.push(.Int { v: cur })
+            cur += step
+        }
+        return .List { items: out }
+    }
+    if name == "enumerate" {
+        if args.len() < 1 { fail py_err("runtime", "Processor raised TypeError.", .None, .None) }
+        let items = iter_to_vec(args[0].clone())?
+        let out: Vec<PyVal> = []
+        for i in 0..items.len() {
+            out.push(.List { items: [.Int { v: i.to_i64() }, items[i].clone()] })
+        }
+        return .List { items: out }
+    }
+    if name == "zip" {
+        if args.len() != 2 { fail py_err("runtime", "Processor raised TypeError.", .None, .None) }
+        let a = iter_to_vec(args[0].clone())?
+        let b = iter_to_vec(args[1].clone())?
+        let n = std.num.min<u64>(a.len(), b.len())
+        let out: Vec<PyVal> = []
+        for i in 0..n {
+            out.push(.List { items: [a[i].clone(), b[i].clone()] })
+        }
+        return .List { items: out }
+    }
+    if name == "list" || name == "tuple" {
+        if args.len() == 0 { return .List { items: [] } }
+        return .List { items: iter_to_vec(args[0].clone())? }
+    }
+    if name == "set" {
+        if args.len() == 0 { return .List { items: [] } }
+        let items = iter_to_vec(args[0].clone())?
+        let uniq: Vec<PyVal> = []
+        for item in items {
+            let exists: bool = false
+            for u in uniq {
+                if py_eq(item, u) { exists = true; break }
+            }
+            if !exists { uniq.push(item.clone()) }
+        }
+        return .List { items: uniq }
+    }
+    if name == "dict" {
+        if args.len() == 0 { return .Dict { keys: [], vals: [] } }
+        if args[0] is .Dict { keys, vals } { return .Dict { keys: keys.clone(), vals: vals.clone() } }
+        let items = iter_to_vec(args[0].clone())?
+        let ks: Vec<str> = []
+        let vs: Vec<PyVal> = []
+        for item in items {
+            let .List { items: pair } = item else { fail py_err("runtime", "Processor raised ValueError.", .None, .None) }
+            if pair.len() != 2 { fail py_err("runtime", "Processor raised ValueError.", .None, .None) }
+            let .Str { v: k } = pair[0].clone() else { fail py_err("runtime", "Processor raised TypeError.", .None, .None) }
+            dict_set(mut ks, mut vs, k, pair[1].clone())
+        }
+        return .Dict { keys: ks, vals: vs }
+    }
+    if name == "sorted" {
+        if args.len() < 1 { fail py_err("runtime", "Processor raised TypeError.", .None, .None) }
+        let items = iter_to_vec(args[0].clone())?
+        // Simple insertion sort
+        for i in 1..items.len() {
+            let key_v = items[i].clone()
+            let j: u64 = i
+            while j > 0 {
+                if eval_binop(">", items[j - 1].clone(), key_v.clone())? is .Bool { v: true } {
+                    items[j] = items[j - 1].clone()
+                    j -= 1
+                } else {
+                    break
+                }
+            }
+            items[j] = move key_v
+        }
+        return .List { items }
+    }
+    if name == "reversed" {
+        if args.len() != 1 { fail py_err("runtime", "Processor raised TypeError.", .None, .None) }
+        let items = iter_to_vec(args[0].clone())?
+        items.reverse()
+        return .List { items }
+    }
+    if name == "isinstance" {
+        if args.len() != 2 { fail py_err("runtime", "Processor raised TypeError.", .None, .None) }
+        return .Bool { v: matches_py_type(args[0].clone(), args[1].clone()) }
+    }
+    if name == "print" {
+        return .NoneVal
+    }
+    fail py_err("runtime", "Processor raised NameError: '$name'.", .None, .None)
+}
+
+priv fn matches_py_type(v: PyVal, spec: PyVal) -> bool {
+    match spec {
+        .Str { v: tag } => {
+            if tag == "__py_type__:str" { return v is .Str { .. } }
+            if tag == "__py_type__:bool" { return v is .Bool { .. } }
+            if tag == "__py_type__:int" { return (v is .Int { .. }) || (v is .Bool { .. }) }
+            if tag == "__py_type__:float" { return v is .Float { .. } }
+            if tag == "__py_type__:list" || tag == "__py_type__:tuple" || tag == "__py_type__:set" { return v is .List { .. } }
+            if tag == "__py_type__:dict" { return v is .Dict { .. } }
+            false
+        },
+        .List { items } => {
+            for it in items {
+                if matches_py_type(v.clone(), it) { return true }
+            }
+            false
+        },
+        _ => false,
+    }
+}

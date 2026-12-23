@@ -1,0 +1,610 @@
+namespace hub.api
+
+priv const RT_HEALTH: u32 = 1
+priv const RT_OVERVIEW: u32 = 2
+
+priv const RT_TAGS_LIST: u32 = 10
+priv const RT_TAGS_CREATE: u32 = 11
+priv const RT_TAG_IMPACT: u32 = 12
+priv const RT_TAG_DELETE: u32 = 13
+
+priv const RT_TRASH_LIST: u32 = 20
+priv const RT_TRASH_DATASET: u32 = 21
+priv const RT_TRASH_RESTORE: u32 = 22
+priv const RT_TRASH_PURGE: u32 = 23
+
+priv const RT_DATASETS_LIST: u32 = 30
+priv const RT_DATASET_GET: u32 = 31
+priv const RT_DATASET_ADD_TAGS: u32 = 32
+priv const RT_DATASET_REMOVE_TAGS: u32 = 33
+priv const RT_DATASET_EXAMPLES: u32 = 34
+priv const RT_DATASET_ACTIVITY: u32 = 35
+priv const RT_DATASET_PROCESSOR: u32 = 36
+priv const RT_DATASET_OUTPUT_GET: u32 = 37
+priv const RT_DATASET_OUTPUT_PUT: u32 = 38
+
+priv const RT_IMPORT_SOURCES: u32 = 40
+priv const RT_IMPORT_SAMPLES: u32 = 41
+priv const RT_IMPORT_PREVIEWS: u32 = 42
+priv const RT_IMPORT_SUBMIT: u32 = 43
+priv const RT_IMPORT_LIST: u32 = 44
+priv const RT_IMPORT_GET: u32 = 45
+priv const RT_IMPORT_CANCEL: u32 = 46
+
+priv const RT_CONN_LIST: u32 = 50
+priv const RT_CONN_CREATE: u32 = 51
+priv const RT_CONN_GET: u32 = 52
+priv const RT_CONN_PUT: u32 = 53
+priv const RT_CONN_DELETE: u32 = 54
+
+priv const RT_INF_PREVIEW: u32 = 60
+priv const RT_INF_TEST: u32 = 61
+priv const RT_INF_RUN_CREATE: u32 = 62
+priv const RT_INF_RUN_LIST: u32 = 63
+priv const RT_INF_RUN_GET: u32 = 64
+priv const RT_INF_RUN_DELETE: u32 = 65
+priv const RT_INF_RUN_RESULTS: u32 = 66
+priv const RT_INF_RUN_CANCEL: u32 = 67
+priv const RT_INF_RUN_RESUME: u32 = 68
+priv const RT_INF_RUN_INPUT: u32 = 69
+
+priv const RT_EVAL_METHODS: u32 = 80
+priv const RT_EVAL_DEF_LIST: u32 = 81
+priv const RT_EVAL_DEF_GET: u32 = 82
+priv const RT_EVAL_DEF_CREATE: u32 = 83
+priv const RT_EVAL_DEF_PUT: u32 = 84
+priv const RT_EVAL_DEF_DELETE: u32 = 85
+
+priv const RT_EVAL_TEST_SCORING: u32 = 90
+priv const RT_EVAL_METHOD_SCHEMA: u32 = 91
+priv const RT_EVAL_FIELDS: u32 = 92
+priv const RT_EVAL_PREVIEW: u32 = 93
+priv const RT_EVAL_TEST_METHOD: u32 = 94
+priv const RT_EVAL_COMPARE: u32 = 95
+priv const RT_EVAL_COMPARE_ROWS: u32 = 96
+
+priv const RT_EVAL_CREATE: u32 = 100
+priv const RT_EVAL_LIST: u32 = 101
+priv const RT_EVAL_GET: u32 = 102
+priv const RT_EVAL_DELETE: u32 = 103
+priv const RT_EVAL_CANCEL: u32 = 104
+priv const RT_EVAL_RESUME: u32 = 105
+priv const RT_EVAL_RESULTS: u32 = 106
+priv const RT_EVAL_SUMMARY: u32 = 107
+priv const RT_EVAL_INPUT: u32 = 108
+
+priv fn json_response(status: u16, val: std.json.Value) -> http.Response {
+    http.Response {
+        status,
+        content_type: "application/json",
+        headers: "",
+        body: http.Body.Text(val.encode()),
+    }
+}
+
+priv fn error_response(err: hub.util.HubError) -> http.Response {
+    let o = std.json.object()
+    match err.detail_json {
+        .Some(dj) => o.push("detail", dj),
+        .None => o.push("detail", hub.util.j_str(err.detail)),
+    }
+    json_response(err.status, o.finish())
+}
+
+priv fn parse_body_json(req: http.Request) -> std.json.Value fails { hub.util.HubError } {
+    hub.util.parse_json_bytes(req.body_bytes())?
+}
+
+priv fn parse_ordinal_param(req: http.Request, idx: u64) -> i64 fails { hub.util.HubError } {
+    let raw = hub.util.decode_path_param(req, idx)?
+    let n: i64 = try {
+        std.text.parse_i64(raw)?
+    } catch {
+        _ => fail hub.util.err_unprocessable("ordinal must be a non-negative integer"),
+    }
+    if n < 0 {
+        fail hub.util.err_unprocessable("ordinal must be non-negative")
+    }
+    n
+}
+
+priv fn parse_tag_paths_body(body: std.json.Value) -> Vec<str> fails { hub.util.HubError } {
+    if !body.is_object() {
+        fail hub.util.err_unprocessable("request body must be a JSON object")
+    }
+    let allowed: [str; 1] = ["paths"]
+    hub.util.obj_forbid_unknown(body, allowed)?
+    if !hub.util.obj_has(body, "paths") {
+        fail hub.util.err_unprocessable("paths is required")
+    }
+    hub.util.obj_str_vec(body, "paths")?
+}
+
+priv fn dispatch_route(
+    req: http.Request,
+    cache: std.sync.Shared<std.sync.Mutex<hub.imports.SampleCache>>,
+    admission: std.sync.Shared<std.sync.Atomic<u64>>,
+) -> http.Response needs {
+    sql.Db,
+    http.Client,
+    hub.imports.SourceAdapter,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Env,
+} fails { hub.util.HubError } {
+    let qpairs = hub.util.parse_query_pairs(req.query())
+
+    match req.route_id {
+        RT_HEALTH => {
+            let o = std.json.object()
+            o.push("status", hub.util.j_str("ok"))
+            json_response(200, o.finish())
+        },
+        RT_OVERVIEW => json_response(200, hub.overview.overview_json()?),
+
+        // Tags
+        RT_TAGS_LIST => {
+            let tags = hub.catalog.list_tags()?
+            json_response(200, hub.catalog.tag_tree_json(tags))
+        },
+        RT_TAGS_CREATE => {
+            let body = parse_body_json(req)?
+            let (tree, created) = hub.catalog.create_tags_forest(body)?
+            let code: u16 = if created { 201 } else { 200 }
+            json_response(code, tree)
+        },
+        RT_TAG_IMPACT => {
+            let path_opt = hub.util.query_get(qpairs, "path")
+            let .Some(path) = path_opt else {
+                fail hub.util.err_unprocessable("query parameter 'path' is required")
+            }
+            if path.len() == 0 {
+                fail hub.util.err_unprocessable("query parameter 'path' is required")
+            }
+            let (paths, count) = hub.catalog.tag_impact(path)?
+            let o = std.json.object()
+            o.push("paths", hub.util.j_str_list(paths))
+            o.push("dataset_count", hub.util.j_int(count))
+            json_response(200, o.finish())
+        },
+        RT_TAG_DELETE => {
+            let body = parse_body_json(req)?
+            if !body.is_object() {
+                fail hub.util.err_unprocessable("request body must be a JSON object")
+            }
+            let allowed: [str; 2] = ["path", "promote_children"]
+            hub.util.obj_forbid_unknown(body, allowed)?
+            let path = hub.util.obj_req_str(body, "path")?
+            let promote = hub.util.obj_bool(body, "promote_children") ?? false
+            hub.catalog.delete_tag(path, promote)?
+            http.Response.no_content()
+        },
+
+        // Trash
+        RT_TRASH_LIST => {
+            let rows = hub.catalog.list_trash()?
+            let arr: Vec<std.json.Value> = []
+            for d in rows { arr.push(d.to_json_value()) }
+            json_response(200, hub.util.j_list(arr))
+        },
+        RT_TRASH_DATASET => {
+            let id = hub.util.decode_path_param(req, 0)?
+            hub.catalog.trash_dataset(id)?
+            http.Response.no_content()
+        },
+        RT_TRASH_RESTORE => {
+            let id = hub.util.decode_path_param(req, 0)?
+            hub.catalog.restore_dataset(id)?
+            http.Response.no_content()
+        },
+        RT_TRASH_PURGE => {
+            let id = hub.util.decode_path_param(req, 0)?
+            hub.catalog.purge_dataset(id)?
+            http.Response.no_content()
+        },
+
+        // Datasets
+        RT_DATASETS_LIST => {
+            let tag_opt: Option<str> = match hub.util.query_get(qpairs, "tag") {
+                .Some(t) => if t.len() == 0 { .None } else { .Some(t) },
+                .None => .None,
+            }
+            let rows = hub.catalog.list_datasets(tag_opt)?
+            let arr: Vec<std.json.Value> = []
+            for d in rows { arr.push(d.to_json_value()) }
+            json_response(200, hub.util.j_list(arr))
+        },
+        RT_DATASET_GET => {
+            let id = hub.util.decode_path_param(req, 0)?
+            let d = hub.catalog.get_by_id(id)?
+            json_response(200, d.to_json_value())
+        },
+        RT_DATASET_ADD_TAGS => {
+            let id = hub.util.decode_path_param(req, 0)?
+            let paths = parse_tag_paths_body(parse_body_json(req)?)?
+            let d = hub.catalog.add_tags_by_id(id, paths)?
+            json_response(200, d.to_json_value())
+        },
+        RT_DATASET_REMOVE_TAGS => {
+            let id = hub.util.decode_path_param(req, 0)?
+            let paths = parse_tag_paths_body(parse_body_json(req)?)?
+            let d = hub.catalog.remove_tags_by_id(id, paths)?
+            json_response(200, d.to_json_value())
+        },
+        RT_DATASET_EXAMPLES => {
+            let id = hub.util.decode_path_param(req, 0)?
+            let offset = hub.util.query_i64(qpairs, "offset", 0, 0, 1_000_000_000)?
+            let limit = hub.util.query_i64(qpairs, "limit", 25, 1, 200)?
+            json_response(200, hub.catalog.examples_page_json(id, offset, limit)?)
+        },
+        RT_DATASET_ACTIVITY => {
+            let id = hub.util.decode_path_param(req, 0)?
+            json_response(200, hub.overview.dataset_activity_json(id)?)
+        },
+        RT_DATASET_PROCESSOR => {
+            let id = hub.util.decode_path_param(req, 0)?
+            let .Some(proc) = hub.catalog.get_processor(id)? else {
+                fail hub.util.err_not_found("processor not found")
+            }
+            json_response(200, proc)
+        },
+        RT_DATASET_OUTPUT_GET => {
+            let id = hub.util.decode_path_param(req, 0)?
+            let fmt = hub.inference.get_output_format(id)?
+            json_response(200, fmt.to_json_value())
+        },
+        RT_DATASET_OUTPUT_PUT => {
+            let id = hub.util.decode_path_param(req, 0)?
+            let body = parse_body_json(req)?
+            let fmt = hub.inference.save_output_format(id, body)?
+            json_response(200, fmt.to_json_value())
+        },
+
+        // Dataset imports
+        RT_IMPORT_SOURCES => json_response(200, hub.imports.sources_view_json()),
+        RT_IMPORT_SAMPLES => {
+            let body = parse_body_json(req)?
+            json_response(200, hub.imports.create_sample(cache, body)?)
+        },
+        RT_IMPORT_PREVIEWS => {
+            let body = parse_body_json(req)?
+            json_response(200, hub.imports.run_preview(cache, body)?)
+        },
+        RT_IMPORT_SUBMIT => {
+            let body = parse_body_json(req)?
+            json_response(202, hub.imports.submit_import(body)?)
+        },
+        RT_IMPORT_LIST => json_response(200, hub.imports.list_jobs_json()?),
+        RT_IMPORT_GET => {
+            let job_id = hub.util.decode_path_param(req, 0)?
+            json_response(200, hub.imports.get_job_json(job_id)?)
+        },
+        RT_IMPORT_CANCEL => {
+            let job_id = hub.util.decode_path_param(req, 0)?
+            json_response(200, hub.imports.cancel_job_json(job_id)?)
+        },
+
+        // Connections
+        RT_CONN_LIST => {
+            let rows = hub.inference.list_profiles()?
+            let arr: Vec<std.json.Value> = []
+            for p in rows { arr.push(p.to_json_value()) }
+            json_response(200, hub.util.j_list(arr))
+        },
+        RT_CONN_CREATE => {
+            let body = parse_body_json(req)?
+            let p = hub.inference.save_profile(body)?
+            json_response(200, p.to_json_value())
+        },
+        RT_CONN_GET => {
+            let pid = hub.util.decode_path_param(req, 0)?
+            let p = hub.inference.get_profile(pid)?
+            json_response(200, p.to_json_value())
+        },
+        RT_CONN_PUT => {
+            let pid = hub.util.decode_path_param(req, 0)?
+            let body = parse_body_json(req)?
+            let p = hub.inference.update_profile(pid, body)?
+            json_response(200, p.to_json_value())
+        },
+        RT_CONN_DELETE => {
+            let pid = hub.util.decode_path_param(req, 0)?
+            hub.inference.delete_profile(pid)?
+            http.Response.no_content()
+        },
+
+        // Inference
+        RT_INF_PREVIEW => {
+            let body = parse_body_json(req)?
+            json_response(200, hub.inference.preview_example_request(body)?)
+        },
+        RT_INF_TEST => {
+            let body = parse_body_json(req)?
+            json_response(200, hub.inference.test_example_request(body, admission)?)
+        },
+        RT_INF_RUN_CREATE => {
+            let body = parse_body_json(req)?
+            json_response(201, hub.inference.create_run(body)?)
+        },
+        RT_INF_RUN_LIST => {
+            let runs = hub.inference.list_runs_json()?
+            json_response(200, hub.util.j_list(runs))
+        },
+        RT_INF_RUN_GET => {
+            let run_id = hub.util.decode_path_param(req, 0)?
+            json_response(200, hub.inference.get_run_json(run_id, true)?)
+        },
+        RT_INF_RUN_DELETE => {
+            let run_id = hub.util.decode_path_param(req, 0)?
+            hub.inference.delete_run(run_id)?
+            http.Response.no_content()
+        },
+        RT_INF_RUN_RESULTS => {
+            let run_id = hub.util.decode_path_param(req, 0)?
+            let offset = hub.util.query_i64(qpairs, "offset", 0, 0, 1_000_000_000)?
+            let limit = hub.util.query_i64(qpairs, "limit", 25, 1, 200)?
+            let ds_opt: Option<str> = match hub.util.query_get(qpairs, "dataset_id") {
+                .Some(s) => if s.len() == 0 { .None } else { .Some(s) },
+                .None => .None,
+            }
+            let errors_only = hub.util.query_bool(qpairs, "errors_only", false)
+            json_response(200, hub.inference.results_page_json(run_id, offset, limit, ds_opt, errors_only)?)
+        },
+        RT_INF_RUN_CANCEL => {
+            let run_id = hub.util.decode_path_param(req, 0)?
+            hub.inference.cancel_run(run_id)?
+            http.Response.no_content()
+        },
+        RT_INF_RUN_RESUME => {
+            let run_id = hub.util.decode_path_param(req, 0)?
+            hub.inference.resume_run(run_id)?
+            http.Response.no_content()
+        },
+        RT_INF_RUN_INPUT => {
+            let run_id = hub.util.decode_path_param(req, 0)?
+            let ds_id = hub.util.decode_path_param(req, 1)?
+            let ordinal = parse_ordinal_param(req, 2)?
+            json_response(200, hub.inference.run_input_json(run_id, ds_id, ordinal)?)
+        },
+
+        // Evaluation methods & definitions
+        RT_EVAL_METHODS => json_response(200, hub.evaluation.methods_json()),
+        RT_EVAL_DEF_LIST => json_response(200, hub.evaluation.list_definitions_json()?),
+        RT_EVAL_DEF_GET => {
+            let id = hub.util.decode_path_param(req, 0)?
+            json_response(200, hub.evaluation.get_definition_json(id)?)
+        },
+        RT_EVAL_DEF_CREATE => {
+            let body = parse_body_json(req)?
+            json_response(200, hub.evaluation.save_definition_json(body, .None)?)
+        },
+        RT_EVAL_DEF_PUT => {
+            let id = hub.util.decode_path_param(req, 0)?
+            let body = parse_body_json(req)?
+            json_response(200, hub.evaluation.save_definition_json(body, .Some(id))?)
+        },
+        RT_EVAL_DEF_DELETE => {
+            let id = hub.util.decode_path_param(req, 0)?
+            hub.evaluation.delete_definition(id)?
+            http.Response.no_content()
+        },
+
+        // Evaluation tools & compare
+        RT_EVAL_TEST_SCORING => {
+            let body = parse_body_json(req)?
+            json_response(200, hub.evaluation.test_scoring_json(body)?)
+        },
+        RT_EVAL_METHOD_SCHEMA => {
+            let body = parse_body_json(req)?
+            json_response(200, hub.evaluation.method_schema_json(body)?)
+        },
+        RT_EVAL_FIELDS => {
+            let body = parse_body_json(req)?
+            json_response(200, hub.evaluation.discover_prompt_fields_json(body)?)
+        },
+        RT_EVAL_PREVIEW => {
+            let body = parse_body_json(req)?
+            json_response(200, hub.evaluation.preview_method_json(body)?)
+        },
+        RT_EVAL_TEST_METHOD => {
+            let body = parse_body_json(req)?
+            json_response(200, hub.evaluation.test_method_json(body, admission)?)
+        },
+        RT_EVAL_COMPARE => {
+            let body = parse_body_json(req)?
+            json_response(200, hub.overview.compare_evaluations_json(body)?)
+        },
+        RT_EVAL_COMPARE_ROWS => {
+            let eval_ids = hub.util.query_all(qpairs, "evaluation_ids")
+            let ds_opt = hub.util.query_get(qpairs, "dataset_id")
+            let .Some(dataset_id) = ds_opt else {
+                fail hub.util.err_unprocessable("query parameter 'dataset_id' is required")
+            }
+            let offset = hub.util.query_i64(qpairs, "offset", 0, 0, 1_000_000_000)?
+            let limit = hub.util.query_i64(qpairs, "limit", 25, 1, 200)?
+            let disagreements = hub.util.query_bool(qpairs, "disagreements_only", false)
+            json_response(200, hub.overview.compare_rows_json(eval_ids, dataset_id, offset, limit, disagreements)?)
+        },
+
+        // Evaluation runs
+        RT_EVAL_CREATE => {
+            let body = parse_body_json(req)?
+            json_response(200, hub.evaluation.create_evaluation_json(body)?)
+        },
+        RT_EVAL_LIST => {
+            let runs = hub.evaluation.list_evaluations_json()?
+            json_response(200, hub.util.j_list(runs))
+        },
+        RT_EVAL_GET => {
+            let run_id = hub.util.decode_path_param(req, 0)?
+            json_response(200, hub.evaluation.get_evaluation_json(run_id)?)
+        },
+        RT_EVAL_DELETE => {
+            let run_id = hub.util.decode_path_param(req, 0)?
+            hub.evaluation.delete_evaluation(run_id)?
+            http.Response.no_content()
+        },
+        RT_EVAL_CANCEL => {
+            let run_id = hub.util.decode_path_param(req, 0)?
+            json_response(200, hub.evaluation.cancel_evaluation_json(run_id)?)
+        },
+        RT_EVAL_RESUME => {
+            let run_id = hub.util.decode_path_param(req, 0)?
+            json_response(200, hub.evaluation.resume_evaluation_json(run_id)?)
+        },
+        RT_EVAL_RESULTS => {
+            let run_id = hub.util.decode_path_param(req, 0)?
+            let offset = hub.util.query_i64(qpairs, "offset", 0, 0, 1_000_000_000)?
+            let limit = hub.util.query_i64(qpairs, "limit", 25, 1, 200)?
+            let dataset_ids = hub.util.query_all(qpairs, "dataset_ids")
+            let tag_paths = hub.util.query_all(qpairs, "tag_paths")
+            let status_opt: Option<str> = match hub.util.query_get(qpairs, "status") {
+                .Some(s) => if s.len() == 0 { .None } else { .Some(s) },
+                .None => .None,
+            }
+            json_response(200, hub.evaluation.results_page_json(run_id, offset, limit, dataset_ids, tag_paths, status_opt)?)
+        },
+        RT_EVAL_SUMMARY => {
+            let run_id = hub.util.decode_path_param(req, 0)?
+            let group_by = hub.util.query_get(qpairs, "group_by") ?? "overall"
+            let seg_opt: Option<str> = match hub.util.query_get(qpairs, "segment_key") {
+                .Some(s) => if s.len() == 0 { .None } else { .Some(s) },
+                .None => .None,
+            }
+            let dataset_ids = hub.util.query_all(qpairs, "dataset_ids")
+            let tag_paths = hub.util.query_all(qpairs, "tag_paths")
+            json_response(200, hub.evaluation.summary_json(run_id, group_by, seg_opt, dataset_ids, tag_paths)?)
+        },
+        RT_EVAL_INPUT => {
+            let run_id = hub.util.decode_path_param(req, 0)?
+            let ds_id = hub.util.decode_path_param(req, 1)?
+            let ordinal = parse_ordinal_param(req, 2)?
+            json_response(200, hub.evaluation.input_detail_json(run_id, ds_id, ordinal)?)
+        },
+
+        _ => error_response(hub.util.err_not_found("not found")),
+    }
+}
+
+pub layer HubApp(
+    cache: std.sync.Shared<std.sync.Mutex<hub.imports.SampleCache>>,
+    admission: std.sync.Shared<std.sync.Atomic<u64>>,
+    cors: http.CorsConfig,
+): http.App needs {
+    sql.Db,
+    http.Client,
+    hub.imports.SourceAdapter,
+    std.sys.Clock,
+    std.sys.Random,
+    std.sys.Env,
+} {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", RT_HEALTH)?
+        b.add(.Get, "/overview", RT_OVERVIEW)?
+
+        // Tags
+        b.add(.Get, "/tags", RT_TAGS_LIST)?
+        b.add(.Post, "/tags", RT_TAGS_CREATE)?
+        b.add(.Get, "/tag-impact", RT_TAG_IMPACT)?
+        b.add(.Post, "/tag-deletion", RT_TAG_DELETE)?
+
+        // Trash
+        b.add(.Get, "/trash", RT_TRASH_LIST)?
+        b.add(.Post, "/trash/{dataset_id}", RT_TRASH_DATASET)?
+        b.add(.Post, "/trash/{dataset_id}/restore", RT_TRASH_RESTORE)?
+        b.add(.Delete, "/trash/{dataset_id}", RT_TRASH_PURGE)?
+
+        // Datasets
+        b.add(.Get, "/datasets", RT_DATASETS_LIST)?
+        b.add(.Get, "/dataset-ids/{dataset_id}", RT_DATASET_GET)?
+        b.add(.Post, "/dataset-ids/{dataset_id}/tags", RT_DATASET_ADD_TAGS)?
+        b.add(.Delete, "/dataset-ids/{dataset_id}/tags", RT_DATASET_REMOVE_TAGS)?
+        b.add(.Get, "/dataset-ids/{dataset_id}/examples", RT_DATASET_EXAMPLES)?
+        b.add(.Get, "/dataset-ids/{dataset_id}/activity", RT_DATASET_ACTIVITY)?
+        b.add(.Get, "/dataset-ids/{dataset_id}/processor", RT_DATASET_PROCESSOR)?
+        b.add(.Get, "/dataset-ids/{dataset_id}/output-format", RT_DATASET_OUTPUT_GET)?
+        b.add(.Put, "/dataset-ids/{dataset_id}/output-format", RT_DATASET_OUTPUT_PUT)?
+
+        // Dataset imports
+        b.add(.Get, "/dataset-sources", RT_IMPORT_SOURCES)?
+        b.add(.Post, "/dataset-source-samples", RT_IMPORT_SAMPLES)?
+        b.add(.Post, "/dataset-previews", RT_IMPORT_PREVIEWS)?
+        b.add(.Post, "/dataset-imports", RT_IMPORT_SUBMIT)?
+        b.add(.Get, "/dataset-imports", RT_IMPORT_LIST)?
+        b.add(.Get, "/dataset-imports/{job_id}", RT_IMPORT_GET)?
+        b.add(.Post, "/dataset-imports/{job_id}/cancel", RT_IMPORT_CANCEL)?
+
+        // Connections
+        b.add(.Get, "/connections", RT_CONN_LIST)?
+        b.add(.Post, "/connections", RT_CONN_CREATE)?
+        b.add(.Get, "/connections/{profile_id}", RT_CONN_GET)?
+        b.add(.Put, "/connections/{profile_id}", RT_CONN_PUT)?
+        b.add(.Delete, "/connections/{profile_id}", RT_CONN_DELETE)?
+
+        // Inference
+        b.add(.Post, "/inference/preview", RT_INF_PREVIEW)?
+        b.add(.Post, "/inference/test", RT_INF_TEST)?
+        b.add(.Post, "/inference/runs", RT_INF_RUN_CREATE)?
+        b.add(.Get, "/inference/runs", RT_INF_RUN_LIST)?
+        b.add(.Get, "/inference/runs/{run_id}", RT_INF_RUN_GET)?
+        b.add(.Delete, "/inference/runs/{run_id}", RT_INF_RUN_DELETE)?
+        b.add(.Get, "/inference/runs/{run_id}/results", RT_INF_RUN_RESULTS)?
+        b.add(.Post, "/inference/runs/{run_id}/cancel", RT_INF_RUN_CANCEL)?
+        b.add(.Post, "/inference/runs/{run_id}/resume", RT_INF_RUN_RESUME)?
+        b.add(.Get, "/inference/runs/{run_id}/datasets/{dataset_id}/inputs/{ordinal}", RT_INF_RUN_INPUT)?
+
+        // Evaluation methods & definitions
+        b.add(.Get, "/evaluation-methods", RT_EVAL_METHODS)?
+        b.add(.Get, "/evaluation-definitions", RT_EVAL_DEF_LIST)?
+        b.add(.Get, "/evaluation-definitions/{id}", RT_EVAL_DEF_GET)?
+        b.add(.Post, "/evaluation-definitions", RT_EVAL_DEF_CREATE)?
+        b.add(.Put, "/evaluation-definitions/{id}", RT_EVAL_DEF_PUT)?
+        b.add(.Delete, "/evaluation-definitions/{id}", RT_EVAL_DEF_DELETE)?
+
+        // Evaluation tools & compare
+        b.add(.Post, "/evaluations/test-scoring", RT_EVAL_TEST_SCORING)?
+        b.add(.Post, "/evaluations/method-schema", RT_EVAL_METHOD_SCHEMA)?
+        b.add(.Post, "/evaluations/fields", RT_EVAL_FIELDS)?
+        b.add(.Post, "/evaluations/preview", RT_EVAL_PREVIEW)?
+        b.add(.Post, "/evaluations/test-method", RT_EVAL_TEST_METHOD)?
+        b.add(.Post, "/evaluations/compare", RT_EVAL_COMPARE)?
+        b.add(.Get, "/evaluations/compare/rows", RT_EVAL_COMPARE_ROWS)?
+
+        // Evaluation runs
+        b.add(.Post, "/evaluations", RT_EVAL_CREATE)?
+        b.add(.Get, "/evaluations", RT_EVAL_LIST)?
+        b.add(.Get, "/evaluations/{run_id}", RT_EVAL_GET)?
+        b.add(.Delete, "/evaluations/{run_id}", RT_EVAL_DELETE)?
+        b.add(.Post, "/evaluations/{run_id}/cancel", RT_EVAL_CANCEL)?
+        b.add(.Post, "/evaluations/{run_id}/resume", RT_EVAL_RESUME)?
+        b.add(.Get, "/evaluations/{run_id}/results", RT_EVAL_RESULTS)?
+        b.add(.Get, "/evaluations/{run_id}/summary", RT_EVAL_SUMMARY)?
+        b.add(.Get, "/evaluations/{run_id}/inputs/{dataset_id}/{ordinal}", RT_EVAL_INPUT)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        let cors_active = cors.allow_origins.len() > 0
+        if cors_active {
+            if http.cors_preflight(req.wire(), req.rx.view_of(), cors) is .Some(ans) {
+                return ans
+            }
+        }
+        let resp: http.Response = if http.unmatched_response(req) is .Some(unmatched) {
+            if unmatched.status == 404 {
+                error_response(hub.util.err_not_found("not found"))
+            } else {
+                unmatched
+            }
+        } else {
+            try {
+                dispatch_route(req, cache, admission)?
+            } catch {
+                e => error_response(e),
+            }
+        }
+        if cors_active {
+            http.apply_cors(req.wire(), req.rx.view_of(), mut resp, cors)
+        }
+        resp
+    }
+}

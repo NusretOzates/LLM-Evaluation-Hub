@@ -1,0 +1,489 @@
+namespace hub.overview
+
+@derive(sql.Row)
+priv struct ActiveImportRow {
+    pub id: str
+    pub name: str
+    pub state: str
+    pub rows_loaded: i64
+    pub created_at: str
+}
+
+@derive(sql.Row)
+priv struct ActiveInfRow {
+    pub id: str
+    pub name: str
+    pub state: str
+    pub total: i64
+    pub created_at: str
+}
+
+@derive(sql.Row)
+priv struct ActiveEvalRow {
+    pub id: str
+    pub state: str
+    pub settings: str
+    pub total: i64
+    pub created_at: str
+}
+
+@derive(sql.Row)
+priv struct CompareRowSql {
+    pub run_id: str
+    pub ordinal: i64
+    pub source_index: i64
+    pub segments: str
+    pub status: Option<str>
+    pub scores: Option<str>
+    pub result: Option<str>
+    pub evidence: Option<str>
+    pub error: Option<str>
+}
+
+pub fn overview_json() -> std.json.Value needs { sql.Db } fails { hub.util.HubError } {
+    let counts_o = std.json.object()
+    try {
+        counts_o.push("datasets", hub.util.j_int(sql.scalar<i64>("SELECT count(*) FROM datasets WHERE trashed_at IS NULL AND purge_pending = 0", [])?))
+        counts_o.push("trash", hub.util.j_int(sql.scalar<i64>("SELECT count(*) FROM datasets WHERE trashed_at IS NOT NULL AND purge_pending = 0", [])?))
+        counts_o.push("connections", hub.util.j_int(sql.scalar<i64>("SELECT count(*) FROM inference_profiles", [])?))
+        counts_o.push("inference_runs", hub.util.j_int(sql.scalar<i64>("SELECT count(*) FROM inference_runs", [])?))
+        counts_o.push("evaluations", hub.util.j_int(sql.scalar<i64>("SELECT count(*) FROM evaluation_runs", [])?))
+        counts_o.push("definitions", hub.util.j_int(sql.scalar<i64>("SELECT count(*) FROM evaluation_definitions", [])?))
+        counts_o.push("imports", hub.util.j_int(sql.scalar<i64>("SELECT count(*) FROM import_jobs", [])?))
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+
+    let active_jobs: Vec<std.json.Value> = []
+    let imp_rows: Vec<ActiveImportRow> = try {
+        sql.query_as<ActiveImportRow>(
+            "SELECT id, name, state, rows_loaded, created_at FROM import_jobs WHERE state IN ('queued', 'running', 'cancelling') ORDER BY created_at DESC",
+            [],
+        )?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    for r in imp_rows {
+        let j = std.json.object()
+        j.push("kind", hub.util.j_str("import"))
+        j.push("id", hub.util.j_str(r.id))
+        j.push("name", hub.util.j_str(r.name))
+        j.push("state", hub.util.j_str(r.state))
+        j.push("completed", hub.util.j_int(r.rows_loaded))
+        j.push("total", hub.util.j_null())
+        j.push("created_at", hub.util.j_str(r.created_at))
+        j.push("href", hub.util.j_str("/imports/${r.id}"))
+        active_jobs.push(j.finish())
+    }
+
+    let inf_rows: Vec<ActiveInfRow> = try {
+        sql.query_as<ActiveInfRow>(
+            "SELECT id, name, state, total, created_at FROM inference_runs WHERE state IN ('queued', 'running', 'canceling') ORDER BY created_at DESC",
+            [],
+        )?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    for r in inf_rows {
+        let comp: i64 = try {
+            sql.scalar<i64>("SELECT count(*) FROM inference_results WHERE run_id = ?", [sql.text(r.id)])?
+        } catch {
+            e => fail hub.util.err_sql(e),
+        }
+        let j = std.json.object()
+        j.push("kind", hub.util.j_str("inference"))
+        j.push("id", hub.util.j_str(r.id))
+        j.push("name", hub.util.j_str(r.name))
+        j.push("state", hub.util.j_str(r.state))
+        j.push("completed", hub.util.j_int(comp))
+        j.push("total", hub.util.j_int(r.total))
+        j.push("created_at", hub.util.j_str(r.created_at))
+        j.push("href", hub.util.j_str("/inference/${r.id}"))
+        active_jobs.push(j.finish())
+    }
+
+    let eval_rows: Vec<ActiveEvalRow> = try {
+        sql.query_as<ActiveEvalRow>(
+            "SELECT id, state, settings, total, created_at FROM evaluation_runs WHERE state IN ('queued', 'running', 'canceling') ORDER BY created_at DESC",
+            [],
+        )?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    for r in eval_rows {
+        let comp: i64 = try {
+            sql.scalar<i64>("SELECT count(*) FROM evaluation_results WHERE run_id = ?", [sql.text(r.id)])?
+        } catch {
+            e => fail hub.util.err_sql(e),
+        }
+        let sj = hub.util.parse_json_str(r.settings)?
+        let j = std.json.object()
+        j.push("kind", hub.util.j_str("evaluation"))
+        j.push("id", hub.util.j_str(r.id))
+        j.push("name", hub.util.j_str(hub.util.obj_str(sj, "name") ?? "Evaluation"))
+        j.push("state", hub.util.j_str(r.state))
+        j.push("completed", hub.util.j_int(comp))
+        j.push("total", hub.util.j_int(r.total))
+        j.push("created_at", hub.util.j_str(r.created_at))
+        j.push("href", hub.util.j_str("/evaluations/${r.id}"))
+        active_jobs.push(j.finish())
+    }
+
+    let all_evals = hub.evaluation.list_evaluations_json()?
+    let recent_evals: Vec<std.json.Value> = []
+    let ev_cap = std.num.min<u64>(8, all_evals.len())
+    for i in 0..ev_cap { recent_evals.push(all_evals[i].clone()) }
+
+    let all_infs = hub.inference.list_runs_json()?
+    let recent_infs: Vec<std.json.Value> = []
+    let inf_cap = std.num.min<u64>(6, all_infs.len())
+    for i in 0..inf_cap { recent_infs.push(all_infs[i].clone()) }
+
+    let out = std.json.object()
+    out.push("counts", counts_o.finish())
+    out.push("active_jobs", hub.util.j_list(active_jobs))
+    out.push("recent_evaluations", hub.util.j_list(recent_evals))
+    out.push("recent_inference_runs", hub.util.j_list(recent_infs))
+    out.finish()
+}
+
+pub fn dataset_activity_json(dataset_id: str) -> std.json.Value needs { sql.Db } fails { hub.util.HubError } {
+    let _ = hub.catalog.get_by_id(dataset_id)?
+    let inf_runs: Vec<std.json.Value> = []
+    for r in hub.inference.list_runs_json()? {
+        if inf_runs.len() >= 10 { break }
+        if hub.util.obj_get(r, "datasets") is .Some(dv) {
+            let matched: bool = false
+            for d in hub.util.list_items(dv) {
+                if hub.util.obj_str(d, "id") is .Some(id) && id == dataset_id {
+                    matched = true
+                    break
+                }
+            }
+            if matched { inf_runs.push(r.clone()) }
+        }
+    }
+    let evals: Vec<std.json.Value> = []
+    for e in hub.evaluation.list_evaluations_json()? {
+        if evals.len() >= 10 { break }
+        if hub.util.obj_get(e, "datasets") is .Some(dv) {
+            let matched: bool = false
+            for d in hub.util.list_items(dv) {
+                if hub.util.obj_str(d, "dataset_id") is .Some(id) && id == dataset_id {
+                    matched = true
+                    break
+                }
+            }
+            if matched { evals.push(e.clone()) }
+        }
+    }
+    let o = std.json.object()
+    o.push("dataset_id", hub.util.j_str(dataset_id))
+    o.push("inference_runs", hub.util.j_list(inf_runs))
+    o.push("evaluations", hub.util.j_list(evals))
+    o.finish()
+}
+
+pub fn compare_evaluations_json(body: std.json.Value) -> std.json.Value needs { sql.Db } fails { hub.util.HubError } {
+    let raw_ids = hub.util.obj_str_vec(body, "evaluation_ids")?
+    if raw_ids.len() < 2 || raw_ids.len() > 10 {
+        fail hub.util.err_unprocessable("select between 2 and 10 evaluations to compare")
+    }
+    let seen_ids: Vec<str> = []
+    let seen_set: Set<str> = Set.new()
+    for eid in raw_ids {
+        if seen_set.insert(eid.clone()) { seen_ids.push(eid.clone()) }
+    }
+    if seen_ids.len() < 2 {
+        fail hub.util.err_unprocessable("select at least two distinct evaluations to compare")
+    }
+    let group_by = hub.util.obj_opt_str(body, "group_by")? ?? "overall"
+    if group_by != "overall" && group_by != "dataset" && group_by != "tag" && group_by != "segment" {
+        fail hub.util.err_unprocessable("unknown grouping")
+    }
+    let segment_key = hub.util.obj_opt_str(body, "segment_key")?
+    let dataset_ids = hub.util.obj_str_vec(body, "dataset_ids")?
+    let tag_paths = hub.util.obj_str_vec(body, "tag_paths")?
+
+    let runs: Vec<std.json.Value> = []
+    for eid in seen_ids {
+        runs.push(hub.evaluation.get_evaluation_json(eid)?)
+    }
+
+    let metrics_order: Vec<str> = []
+    let metrics_by_name: Map<str, std.json.Value> = Map.new()
+    let all_datasets: Map<str, str> = Map.new()
+    let ds_counts: Map<str, i64> = Map.new()
+    let all_tags: Set<str> = Set.new()
+    let seg_keys: Set<str> = Set.new()
+
+    for run in runs {
+        if hub.util.obj_get(run, "settings") is .Some(sv) {
+            if hub.util.obj_get(sv, "metrics") is .Some(mv) {
+                for m in hub.util.list_items(mv) {
+                    if hub.util.obj_str(m, "name") is .Some(mn) {
+                        if !metrics_by_name.contains(mn) {
+                            metrics_order.push(mn.clone())
+                            metrics_by_name.insert(mn.clone(), m.clone())
+                        }
+                    }
+                }
+            }
+        }
+        if hub.util.obj_get(run, "datasets") is .Some(dv) {
+            for ds in hub.util.list_items(dv) {
+                let did = hub.util.obj_str(ds, "dataset_id") ?? ""
+                let dname = hub.util.obj_str(ds, "name") ?? ""
+                all_datasets.insert(did.clone(), dname)
+                let cnt = ds_counts.lookup(did) ?? 0
+                ds_counts.insert(did.clone(), cnt + 1)
+                if hub.util.obj_get(ds, "tags") is .Some(tv) {
+                    for t_item in hub.util.list_items(tv) {
+                        if t_item.as_str() is .Some(tag) {
+                            let parts = tag.split("/")
+                            let cur: str = ""
+                            for i in 0..parts.len() {
+                                cur = if i == 0 { parts[i].clone() } else { "$cur/${parts[i]}" }
+                                let _ = all_tags.insert(cur.clone())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if hub.util.obj_get(run, "segment_keys") is .Some(skv) {
+            for sk in hub.util.list_items(skv) {
+                if sk.as_str() is .Some(s) { let _ = seg_keys.insert(s) }
+            }
+        }
+    }
+
+    // Group key ("S:..." or "N:") -> Map<run_id, cell_json>
+    let group_order: Vec<Option<str>> = []
+    let group_seen: Set<str> = Set.new()
+    let group_cells: Map<str, Map<str, std.json.Value>> = Map.new()
+
+    for run in runs {
+        let run_id = hub.util.obj_str(run, "id") ?? ""
+        let metric_names: Vec<str> = []
+        if hub.util.obj_get(run, "settings") is .Some(sv) {
+            if hub.util.obj_get(sv, "metrics") is .Some(mv) {
+                for m in hub.util.list_items(mv) {
+                    if hub.util.obj_str(m, "name") is .Some(mn) { metric_names.push(mn) }
+                }
+            }
+        }
+        let rows = hub.evaluation.load_scoped_rows(run_id, dataset_ids, tag_paths)?
+        let (r_order, r_buckets) = hub.evaluation.aggregate_groups(rows, group_by, segment_key)?
+        for kopt in r_order {
+            let mk = match kopt { .Some(s) => "S:$s", .None => "N:" }
+            if group_seen.insert(mk.clone()) {
+                group_order.push(kopt.clone())
+            }
+            if r_buckets.lookup(mk) is .Some(bucket) {
+                let cell = hub.evaluation.bucket_to_cell_json(bucket, metric_names, false)
+                let cmap = group_cells.lookup(mk) ?? Map.new()
+                cmap.insert(run_id.clone(), move cell)
+                group_cells.insert(move mk, move cmap)
+            }
+        }
+    }
+
+    if group_by != "overall" {
+        group_order.sort_by { a, b =>
+            match a {
+                .None => match b { .None => .Equal, .Some(_) => .Greater },
+                .Some(sa) => match b { .None => .Less, .Some(sb) => hub.util.str_cmp_ci(sa, sb) },
+            }
+        }
+    }
+
+    // Build runs descriptors
+    let run_descs: Vec<std.json.Value> = []
+    for r in runs {
+        let st = hub.util.obj_get(r, "settings") ?? hub.util.j_empty_obj()
+        let rd = std.json.object()
+        rd.push("id", hub.util.obj_get(r, "id") ?? hub.util.j_str(""))
+        rd.push("name", hub.util.obj_get(st, "name") ?? hub.util.j_str(""))
+        rd.push("state", hub.util.obj_get(r, "state") ?? hub.util.j_str(""))
+        rd.push("method_id", hub.util.obj_get(st, "method_id") ?? hub.util.j_str(""))
+        rd.push("method_label", hub.util.obj_get(r, "method_label") ?? hub.util.j_str(""))
+        rd.push("source_inference_run_id", hub.util.obj_get(r, "source_inference_run_id") ?? hub.util.j_str(""))
+        rd.push("source_run_name", hub.util.obj_get(r, "source_run_name") ?? hub.util.j_str(""))
+        rd.push("source_model", hub.util.obj_get(r, "source_model") ?? hub.util.j_str(""))
+        rd.push("created_at", hub.util.obj_get(r, "created_at") ?? hub.util.j_str(""))
+        rd.push("datasets", hub.util.obj_get(r, "datasets") ?? hub.util.j_list([]))
+        rd.push("metrics", hub.util.obj_get(st, "metrics") ?? hub.util.j_list([]))
+        run_descs.push(rd.finish())
+    }
+
+    let metrics_arr: Vec<std.json.Value> = []
+    for mn in metrics_order {
+        if metrics_by_name.lookup(mn) is .Some(mv) { metrics_arr.push(mv) }
+    }
+
+    let ds_pairs: Vec<(str, str)> = []
+    all_datasets.for_each { k, v => ds_pairs.push((k.clone(), v.clone())) }
+    ds_pairs.sort_by { a, b => hub.util.str_cmp_ci(a.1, b.1) }
+
+    let shared_ds: Vec<std.json.Value> = []
+    let all_ds: Vec<std.json.Value> = []
+    for dp in ds_pairs {
+        let d_o = std.json.object()
+        d_o.push("dataset_id", hub.util.j_str(dp.0))
+        d_o.push("name", hub.util.j_str(dp.1))
+        let dv = d_o.finish()
+        all_ds.push(dv.clone())
+        if (ds_counts.lookup(dp.0) ?? 0) >= 2 {
+            shared_ds.push(dv)
+        }
+    }
+
+    let tags_sorted: Vec<str> = []
+    for t in all_tags.items_view() { tags_sorted.push(t.clone()) }
+    tags_sorted.sort()
+
+    let segs_sorted: Vec<str> = []
+    for sk in seg_keys.items_view() { segs_sorted.push(sk.clone()) }
+    segs_sorted.sort()
+
+    let groups_arr: Vec<std.json.Value> = []
+    for kopt in group_order {
+        let mk = match kopt { .Some(s) => "S:$s", .None => "N:" }
+        let cells_o = std.json.object()
+        if group_cells.lookup(mk) is .Some(cmap) {
+            for eid in seen_ids {
+                if cmap.lookup(eid) is .Some(cv) {
+                    cells_o.push(eid, cv)
+                }
+            }
+        }
+        let go = std.json.object()
+        go.push("key", hub.util.j_opt_str(kopt))
+        go.push("cells", cells_o.finish())
+        groups_arr.push(go.finish())
+    }
+
+    let resp = std.json.object()
+    resp.push("runs", hub.util.j_list(run_descs))
+    resp.push("metrics", hub.util.j_list(metrics_arr))
+    resp.push("shared_datasets", hub.util.j_list(shared_ds))
+    resp.push("all_datasets", hub.util.j_list(all_ds))
+    resp.push("all_tags", hub.util.j_str_list(tags_sorted))
+    resp.push("segment_keys", hub.util.j_str_list(segs_sorted))
+    resp.push("groups", hub.util.j_list(groups_arr))
+    resp.finish()
+}
+
+pub fn compare_rows_json(
+    evaluation_ids: Vec<str>,
+    dataset_id: str,
+    offset: i64,
+    limit: i64,
+    disagreements_only: bool,
+) -> std.json.Value needs { sql.Db } fails { hub.util.HubError } {
+    if evaluation_ids.len() < 2 || evaluation_ids.len() > 10 {
+        fail hub.util.err_unprocessable("select between 2 and 10 evaluations to compare")
+    }
+    let seen_ids: Vec<str> = []
+    let seen_set: Set<str> = Set.new()
+    for eid in evaluation_ids {
+        if seen_set.insert(eid.clone()) { seen_ids.push(eid.clone()) }
+    }
+    for eid in seen_ids {
+        let _ = hub.evaluation.get_evaluation_json(eid)?
+    }
+
+    let marks = hub.util.sql_in_placeholders(seen_ids.len())
+    let params: Vec<sql.Val> = [sql.text(dataset_id)]
+    for eid in seen_ids { params.push(sql.text(eid)) }
+
+    let rows: Vec<CompareRowSql> = try {
+        sql.query_as<CompareRowSql>(
+            "SELECT i.run_id, i.ordinal, i.source_index, i.segments, r.status, r.scores, r.result, r.evidence, r.error FROM evaluation_inputs i LEFT JOIN evaluation_results r ON r.run_id = i.run_id AND r.dataset_id = i.dataset_id AND r.ordinal = i.ordinal WHERE i.dataset_id = ? AND i.run_id IN ($marks) ORDER BY i.ordinal, i.run_id",
+            params.view_of(),
+        )?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+
+    let ord_order: Vec<i64> = []
+    let ord_seen: Set<i64> = Set.new()
+    let ord_source: Map<i64, i64> = Map.new()
+    let ord_segs: Map<i64, std.json.Value> = Map.new()
+    let ord_outcomes: Map<i64, Map<str, std.json.Value>> = Map.new()
+
+    for r in rows {
+        if ord_seen.insert(r.ordinal) {
+            ord_order.push(r.ordinal)
+            ord_source.insert(r.ordinal, r.source_index)
+            ord_segs.insert(r.ordinal, hub.util.parse_json_str(r.segments)?)
+        }
+        let oc = std.json.object()
+        oc.push("status", hub.util.j_str(r.status ?? "pending"))
+        oc.push("scores", match r.scores { .Some(s) => hub.util.parse_json_str(s)?, .None => hub.util.j_null() })
+        oc.push("result", match r.result { .Some(s) => hub.util.parse_json_str(s)?, .None => hub.util.j_null() })
+        oc.push("evidence", match r.evidence { .Some(s) => hub.util.parse_json_str(s)?, .None => hub.util.j_null() })
+        oc.push("error", hub.util.j_opt_str(r.error))
+        let omap = ord_outcomes.lookup(r.ordinal) ?? Map.new()
+        omap.insert(r.run_id.clone(), oc.finish())
+        ord_outcomes.insert(r.ordinal, move omap)
+    }
+    ord_order.sort()
+
+    let items: Vec<std.json.Value> = []
+    for ord in ord_order {
+        let omap = ord_outcomes.lookup(ord) ?? Map.new()
+        if disagreements_only {
+            let statuses: Set<str> = Set.new()
+            let metric_vals: Map<str, Set<i64>> = Map.new()
+            omap.for_each { _, oc =>
+                let st = hub.util.obj_str(oc, "status") ?? "pending"
+                let _ = statuses.insert(st)
+                if hub.util.obj_get(oc, "scores") is .Some(sc) && sc.is_object() {
+                    for pair in hub.util.obj_entries(sc) {
+                        if pair.1.as_f64() is .Some(fv) {
+                            let scaled: i64 = std.f64.round(fv * 1_000_000.0).to_i64()
+                            let mset = metric_vals.lookup(pair.0) ?? Set.new()
+                            let _ = mset.insert(scaled)
+                            metric_vals.insert(pair.0.clone(), move mset)
+                        }
+                    }
+                }
+            }
+            let disagrees: bool = statuses.len() > 1
+            if !disagrees {
+                metric_vals.for_each { _, vs =>
+                    if vs.len() > 1 { disagrees = true }
+                }
+            }
+            if !disagrees { continue }
+        }
+        let oc_obj = std.json.object()
+        for eid in seen_ids {
+            if omap.lookup(eid) is .Some(v) {
+                oc_obj.push(eid, v)
+            }
+        }
+        let item = std.json.object()
+        item.push("ordinal", hub.util.j_int(ord))
+        item.push("source_index", hub.util.j_int(ord_source.lookup(ord) ?? ord))
+        item.push("segments", ord_segs.lookup(ord) ?? hub.util.j_empty_obj())
+        item.push("outcomes", oc_obj.finish())
+        items.push(item.finish())
+    }
+
+    let total: i64 = items.len().to_i64()
+    let start: u64 = if offset < 0 { 0 } else { offset.to_u64() }
+    let end: u64 = std.num.min<u64>(start + limit.to_u64(), items.len())
+    let page: Vec<std.json.Value> = []
+    for i in start..end { page.push(items[i].clone()) }
+
+    let out = std.json.object()
+    out.push("dataset_id", hub.util.j_str(dataset_id))
+    out.push("total", hub.util.j_int(total))
+    out.push("offset", hub.util.j_int(offset))
+    out.push("limit", hub.util.j_int(limit))
+    out.push("rows", hub.util.j_list(page))
+    out.finish()
+}

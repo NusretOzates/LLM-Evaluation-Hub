@@ -1,0 +1,975 @@
+namespace hub.catalog
+
+@derive(sql.Row)
+pub struct TagRow {
+    pub id: str
+    pub name: str
+    pub parent_id: Option<str>
+    pub path: str
+}
+
+@derive(sql.Row)
+pub struct TagListRow {
+    pub name: str
+    pub path: str
+    pub parent: Option<str>
+}
+
+@derive(sql.Row)
+pub struct DatasetSqlRow {
+    pub id: str
+    pub name: str
+    pub created_at: str
+    pub processor_id: str
+    pub source_type: str
+    pub repo_id: Option<str>
+    pub config: Option<str>
+    pub split: Option<str>
+    pub revision: Option<str>
+    pub resolved_sha: Option<str>
+    pub row_limit: Option<i64>
+    pub rows_loaded: i64
+    pub rows_kept: i64
+    pub rows_dropped: i64
+    pub segment_keys: str
+    pub snapshot_format_version: i64
+    pub trashed_at: Option<str>
+    pub purge_pending: i64
+}
+
+@derive(sql.Row)
+pub struct DatasetTagLink {
+    pub dataset_id: str
+    pub path: str
+}
+
+@derive(sql.Row)
+pub struct DatasetRowSql {
+    pub ordinal: i64
+    pub source_index: i64
+    pub conversation: str
+    pub expected_output: Option<str>
+    pub extras: str
+    pub tools: str
+    pub segments: str
+}
+
+@derive(sql.Row)
+pub struct PathOnlyRow {
+    pub path: str
+}
+
+@derive(sql.Row)
+pub struct IdPathRow {
+    pub id: str
+    pub path: str
+}
+
+@derive(sql.Row)
+pub struct PayloadRow {
+    pub payload: str
+}
+
+pub struct DatasetView {
+    pub id: str
+    pub name: str
+    pub created_at: str
+    pub processor_id: str
+    pub source_type: str
+    pub repo_id: Option<str>
+    pub config: Option<str>
+    pub split: Option<str>
+    pub revision: Option<str>
+    pub resolved_sha: Option<str>
+    pub row_limit: Option<i64>
+    pub rows_loaded: i64
+    pub rows_kept: i64
+    pub rows_dropped: i64
+    pub segment_keys: Vec<str>
+    pub tags: Vec<str>
+    pub snapshot_format_version: i64
+}
+
+pub fn DatasetView.to_json_value(d: DatasetView) -> std.json.Value {
+    let o = std.json.object()
+    o.push("id", hub.util.j_str(d.id))
+    o.push("name", hub.util.j_str(d.name))
+    o.push("created_at", hub.util.j_str(d.created_at))
+    o.push("processor_id", hub.util.j_str(d.processor_id))
+    o.push("source_type", hub.util.j_str(d.source_type))
+    o.push("repo_id", hub.util.j_opt_str(d.repo_id))
+    o.push("config", hub.util.j_opt_str(d.config))
+    o.push("split", hub.util.j_opt_str(d.split))
+    o.push("revision", hub.util.j_opt_str(d.revision))
+    o.push("resolved_sha", hub.util.j_opt_str(d.resolved_sha))
+    o.push("row_limit", hub.util.j_opt_i64(d.row_limit))
+    o.push("rows_loaded", hub.util.j_int(d.rows_loaded))
+    o.push("rows_kept", hub.util.j_int(d.rows_kept))
+    o.push("rows_dropped", hub.util.j_int(d.rows_dropped))
+    o.push("segment_keys", hub.util.j_str_list(d.segment_keys))
+    o.push("tags", hub.util.j_str_list(d.tags))
+    o.finish()
+}
+
+pub struct StoredRow {
+    pub ordinal: i64
+    pub source_index: i64
+    pub example: hub.records.ProcessedExample
+}
+
+// ============================================================================
+// Tags
+// ============================================================================
+
+pub fn list_tags() -> Vec<TagListRow> needs { sql.Db } fails { hub.util.HubError } {
+    try {
+        sql.query_as<TagListRow>(
+            "SELECT child.name AS name, child.path AS path, parent.path AS parent FROM tags AS child LEFT JOIN tags AS parent ON parent.id = child.parent_id ORDER BY child.path",
+            [],
+        )?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+}
+
+pub fn tag_tree_json(tags: Vec<TagListRow>) -> std.json.Value {
+    // Map parent path -> Vec<TagListRow>
+    let children_map: Map<str, Vec<TagListRow>> = Map.new()
+    let roots: Vec<TagListRow> = []
+    for t in tags {
+        match t.parent {
+            .None => roots.push(t.clone()),
+            .Some(p) => {
+                let list = children_map.lookup(p) ?? []
+                list.push(t.clone())
+                children_map.insert(p.clone(), move list)
+            },
+        }
+    }
+    build_tree_level(roots, children_map)
+}
+
+priv fn build_tree_level(nodes: Vec<TagListRow>, children_map: Map<str, Vec<TagListRow>>) -> std.json.Value {
+    let sorted = nodes.clone()
+    sorted.sort_by { a, b => a.name.cmp(b.name) }
+    let o = std.json.object()
+    for node in sorted {
+        let kids = children_map.lookup(node.path) ?? []
+        let child_obj = build_tree_level(kids, children_map)
+        let n_obj = std.json.object()
+        n_obj.push("path", hub.util.j_str(node.path))
+        n_obj.push("children", child_obj)
+        o.push(node.name, n_obj.finish())
+    }
+    o.finish()
+}
+
+pub fn create_tags_forest(body: std.json.Value) -> (std.json.Value, bool) needs { sql.Db, std.sys.Random } fails { hub.util.HubError } {
+    if !body.is_object() {
+        fail hub.util.err_unprocessable("tag forest must be a JSON object")
+    }
+    let normalized = normalize_forest(body)?
+    if hub.util.obj_entries(normalized).len() == 0 {
+        fail hub.util.err_unprocessable("tag forest must not be empty")
+    }
+    let paths: Vec<Vec<str>> = []
+    collect_leaf_paths(normalized, [], mut paths)?
+    let created = ensure_paths(paths)?
+    let rendered = render_branch_tree(normalized, .None)
+    (rendered, created)
+}
+
+priv fn normalize_forest(node: std.json.Value) -> std.json.Value fails { hub.util.HubError } {
+    if !node.is_object() {
+        fail hub.util.err_unprocessable("tag branch children must be an object")
+    }
+    let seen: Set<str> = Set.new()
+    let o = std.json.object()
+    for pair in hub.util.obj_entries(node) {
+        let name = pair.0.trim()
+        if name.len() == 0 || name.contains("/") {
+            fail hub.util.err_unprocessable("tag name must not be empty or contain '/'")
+        }
+        if !seen.insert(name.clone()) {
+            fail hub.util.err_unprocessable("duplicate tag name: $name")
+        }
+        let branch = pair.1
+        if !branch.is_object() {
+            fail hub.util.err_unprocessable("tag branch must be an object")
+        }
+        let allowed: [str; 2] = ["path", "children"]
+        hub.util.obj_forbid_unknown(branch, allowed)?
+        let path_opt = hub.util.obj_opt_str(branch, "path")?
+        let children_v: std.json.Value = match hub.util.obj_get(branch, "children") {
+            .None => hub.util.j_empty_obj(),
+            .Some(cv) => {
+                if cv.is_null() { hub.util.j_empty_obj() } else { normalize_forest(cv)? }
+            },
+        }
+        let bo = std.json.object()
+        if path_opt is .Some(ps) { bo.push("path", hub.util.j_str(ps)) }
+        bo.push("children", children_v)
+        o.push(name, bo.finish())
+    }
+    o.finish()
+}
+
+priv fn collect_leaf_paths(forest: std.json.Value, prefix: Vec<str>, mut out: Vec<Vec<str>>) fails { hub.util.HubError } {
+    let entries = hub.util.obj_entries(forest)
+    entries.sort_by { a, b => a.0.cmp(b.0) }
+    for pair in entries {
+        let segs = prefix.clone()
+        segs.push(pair.0.clone())
+        let expected = std.text.join(segs, "/")
+        if hub.util.obj_opt_str(pair.1, "path")? is .Some(given) {
+            if given != expected {
+                fail hub.util.err_unprocessable("tag path does not match its place in the tree")
+            }
+        }
+        let kids = hub.util.obj_get(pair.1, "children") ?? hub.util.j_empty_obj()
+        if hub.util.obj_entries(kids).len() > 0 {
+            collect_leaf_paths(kids, segs, mut out)?
+        } else {
+            out.push(segs)
+        }
+    }
+}
+
+priv fn render_branch_tree(forest: std.json.Value, parent: Option<str>) -> std.json.Value {
+    let entries = hub.util.obj_entries(forest)
+    entries.sort_by { a, b => a.0.cmp(b.0) }
+    let o = std.json.object()
+    for pair in entries {
+        let path = match parent {
+            .None => pair.0.clone(),
+            .Some(p) => "$p/${pair.0}",
+        }
+        let kids = hub.util.obj_get(pair.1, "children") ?? hub.util.j_empty_obj()
+        let bo = std.json.object()
+        bo.push("path", hub.util.j_str(path))
+        bo.push("children", render_branch_tree(kids, .Some(path.clone())))
+        o.push(pair.0, bo.finish())
+    }
+    o.finish()
+}
+
+pub fn ensure_paths(paths: Vec<Vec<str>>) -> bool needs { sql.Db, std.sys.Random } fails { hub.util.HubError } {
+    if paths.len() == 0 {
+        fail hub.util.err_unprocessable("tag path must not be empty")
+    }
+    let created_any: bool = false
+    for segs in paths {
+        if segs.len() == 0 {
+            fail hub.util.err_unprocessable("tag path must not be empty")
+        }
+        let parent_id: Option<str> = .None
+        let cur_path: str = ""
+        for i in 0..segs.len() {
+            let name = segs[i].clone()
+            if name.len() == 0 || name.contains("/") {
+                fail hub.util.err_unprocessable("tag name must not be empty or contain '/'")
+            }
+            cur_path = if i == 0 { name.clone() } else { "$cur_path/$name" }
+            let existing: Option<TagRow> = try {
+                sql.query_opt<TagRow>("SELECT id, name, parent_id, path FROM tags WHERE path = ?", [sql.text(cur_path)])?
+            } catch {
+                e => fail hub.util.err_sql(e),
+            }
+            match existing {
+                .Some(row) => {
+                    parent_id = .Some(row.id)
+                },
+                .None => {
+                    let new_id = hub.util.uuid_v4()
+                    let pval: sql.Val = match parent_id {
+                        .Some(pid) => sql.text(pid),
+                        .None => sql.null(),
+                    }
+                    try {
+                        let _ = sql.exec(
+                            "INSERT INTO tags (id, name, parent_id, path) VALUES (?, ?, ?, ?)",
+                            [sql.text(new_id), sql.text(name), pval, sql.text(cur_path)],
+                        )?
+                    } catch {
+                        e => fail hub.util.err_sql(e),
+                    }
+                    parent_id = .Some(new_id)
+                    created_any = true
+                },
+            }
+        }
+    }
+    created_any
+}
+
+pub fn require_tag(path: str) -> TagRow needs { sql.Db } fails { hub.util.HubError } {
+    let row_opt: Option<TagRow> = try {
+        sql.query_opt<TagRow>("SELECT id, name, parent_id, path FROM tags WHERE path = ?", [sql.text(path)])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    match row_opt {
+        .Some(r) => r,
+        .None => fail hub.util.err_not_found("unknown tag: $path"),
+    }
+}
+
+pub fn descendant_ids(path: str) -> Vec<str> needs { sql.Db } fails { hub.util.HubError } {
+    let all_rows: Vec<TagRow> = try {
+        sql.query_as<TagRow>("SELECT id, name, parent_id, path FROM tags", [])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let root_id: Option<str> = .None
+    let children: Map<str, Vec<str>> = Map.new()
+    for r in all_rows {
+        if r.path == path {
+            root_id = .Some(r.id.clone())
+        }
+        if r.parent_id is .Some(pid) {
+            let list = children.lookup(pid) ?? []
+            list.push(r.id.clone())
+            children.insert(pid.clone(), move list)
+        }
+    }
+    let .Some(rid) = root_id else {
+        fail hub.util.err_not_found("unknown tag: $path")
+    }
+    let found: Vec<str> = []
+    let stack: Vec<str> = [rid]
+    while stack.len() > 0 {
+        let cur = try { stack.pop()? } catch { NotFound {} => break }
+        found.push(cur.clone())
+        if children.lookup(cur) is .Some(kids) {
+            for k in kids { stack.push(k.clone()) }
+        }
+    }
+    found
+}
+
+pub fn tag_impact(path: str) -> (Vec<str>, i64) needs { sql.Db } fails { hub.util.HubError } {
+    let ids = descendant_ids(path)?
+    let marks = hub.util.sql_in_placeholders(ids.len())
+    let params: Vec<sql.Val> = []
+    for id in ids { params.push(sql.text(id)) }
+    let path_rows: Vec<PathOnlyRow> = try {
+        sql.query_as<PathOnlyRow>("SELECT path FROM tags WHERE id IN ($marks) ORDER BY path", params.view_of())?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let paths: Vec<str> = []
+    for pr in path_rows { paths.push(pr.path.clone()) }
+    let count: i64 = try {
+        sql.scalar<i64>("SELECT COUNT(DISTINCT dataset_id) FROM dataset_tags WHERE tag_id IN ($marks)", params.view_of())?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    (paths, count)
+}
+
+pub fn delete_tag(path: str, promote_children: bool) needs { sql.Db, std.sys.Random } fails { hub.util.HubError } {
+    let row = require_tag(path)?
+    let ids = descendant_ids(path)?
+    let id_set: Set<str> = Set.new()
+    for id in ids { let _ = id_set.insert(id.clone()) }
+
+    if promote_children {
+        let prefix = "${hub.util.escape_sql_like(path)}/%"
+        let descendants: Vec<IdPathRow> = try {
+            sql.query_as<IdPathRow>(
+                "SELECT id, path FROM tags WHERE path LIKE ? ESCAPE '\\' ORDER BY length(path)",
+                [sql.text(prefix)],
+            )?
+        } catch {
+            e => fail hub.util.err_sql(e),
+        }
+        let parent_prefix: str = rpartition_parent(path)
+        let replacements: Vec<(str, str)> = []
+        for item in descendants {
+            let tail: view str = item.path[(path.len() + 1)..]
+            let dest = if parent_prefix.len() > 0 { "$parent_prefix/$tail" } else { tail.to_owned() }
+            replacements.push((item.id.clone(), dest))
+        }
+        // Check conflicts before mutating
+        for rep in replacements {
+            let existing: Option<IdPathRow> = try {
+                sql.query_opt<IdPathRow>("SELECT id, path FROM tags WHERE path = ?", [sql.text(rep.1)])?
+            } catch {
+                e => fail hub.util.err_sql(e),
+            }
+            if existing is .Some(ex) && !id_set.contains(ex.id) {
+                fail hub.util.err_conflict("duplicate tag: ${rep.1}")
+            }
+        }
+        let parent_val: sql.Val = match row.parent_id {
+            .Some(pid) => sql.text(pid),
+            .None => sql.null(),
+        }
+        try {
+            let _ = sql.exec("DELETE FROM dataset_tags WHERE tag_id = ?", [sql.text(row.id)])?
+            let _ = sql.exec("UPDATE tags SET parent_id = ? WHERE parent_id = ?", [parent_val, sql.text(row.id)])?
+            let _ = sql.exec("DELETE FROM tags WHERE id = ?", [sql.text(row.id)])?
+            for rep in replacements {
+                let tmp = "/__moving__/${hub.util.uuid_v4()}"
+                let _ = sql.exec("UPDATE tags SET path = ? WHERE id = ?", [sql.text(tmp), sql.text(rep.0)])?
+            }
+            for rep in replacements {
+                let _ = sql.exec("UPDATE tags SET path = ? WHERE id = ?", [sql.text(rep.1), sql.text(rep.0)])?
+            }
+        } catch {
+            e => fail hub.util.err_sql(e),
+        }
+    } else {
+        let marks = hub.util.sql_in_placeholders(ids.len())
+        let params: Vec<sql.Val> = []
+        for id in ids { params.push(sql.text(id)) }
+        try {
+            let _ = sql.exec("DELETE FROM dataset_tags WHERE tag_id IN ($marks)", params.view_of())?
+            let rev = ids.clone()
+            rev.reverse()
+            for tid in rev {
+                let _ = sql.exec("DELETE FROM tags WHERE id = ?", [sql.text(tid)])?
+            }
+        } catch {
+            e => fail hub.util.err_sql(e),
+        }
+    }
+}
+
+priv fn rpartition_parent(path: str) -> str {
+    let last_slash: Option<u64> = .None
+    for i in 0..path.len() {
+        if path.byte(i) == '/' { last_slash = .Some(i) }
+    }
+    match last_slash {
+        .Some(pos) => {
+            let p: view str = path[..pos]
+            p.to_owned()
+        },
+        .None => "",
+    }
+}
+
+pub fn paths_for_dataset(dataset_id: str) -> Vec<str> needs { sql.Db } fails { hub.util.HubError } {
+    let rows: Vec<PathOnlyRow> = try {
+        sql.query_as<PathOnlyRow>(
+            "SELECT tags.path AS path FROM dataset_tags JOIN tags ON tags.id = dataset_tags.tag_id WHERE dataset_tags.dataset_id = ? ORDER BY tags.path",
+            [sql.text(dataset_id)],
+        )?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let out: Vec<str> = []
+    for r in rows { out.push(r.path.clone()) }
+    out
+}
+
+// ============================================================================
+// Datasets
+// ============================================================================
+
+priv fn row_to_view(row: DatasetSqlRow, tags: Vec<str>) -> DatasetView fails { hub.util.HubError } {
+    let seg_json = hub.util.parse_json_str(row.segment_keys)?
+    let seg_keys: Vec<str> = []
+    for item in hub.util.list_items(seg_json) {
+        if item.as_str() is .Some(s) { seg_keys.push(s) }
+    }
+    DatasetView {
+        id: row.id.clone(),
+        name: row.name.clone(),
+        created_at: row.created_at.clone(),
+        processor_id: row.processor_id.clone(),
+        source_type: row.source_type.clone(),
+        repo_id: row.repo_id.clone(),
+        config: row.config.clone(),
+        split: row.split.clone(),
+        revision: row.revision.clone(),
+        resolved_sha: row.resolved_sha.clone(),
+        row_limit: row.row_limit,
+        rows_loaded: row.rows_loaded,
+        rows_kept: row.rows_kept,
+        rows_dropped: row.rows_dropped,
+        segment_keys: seg_keys,
+        tags: tags.clone(),
+        snapshot_format_version: row.snapshot_format_version,
+    }
+}
+
+pub fn list_datasets(tag_opt: Option<str>) -> Vec<DatasetView> needs { sql.Db } fails { hub.util.HubError } {
+    let rows: Vec<DatasetSqlRow> = match tag_opt {
+        .None => try {
+            sql.query_as<DatasetSqlRow>("SELECT * FROM datasets WHERE trashed_at IS NULL AND purge_pending = 0 ORDER BY name", [])?
+        } catch {
+            e => fail hub.util.err_sql(e),
+        },
+        .Some(tag_path) => {
+            let tag_ids = descendant_ids(tag_path)?
+            let marks = hub.util.sql_in_placeholders(tag_ids.len())
+            let params: Vec<sql.Val> = []
+            for tid in tag_ids { params.push(sql.text(tid)) }
+            try {
+                sql.query_as<DatasetSqlRow>(
+                    "SELECT DISTINCT datasets.* FROM datasets JOIN dataset_tags ON dataset_tags.dataset_id = datasets.id WHERE datasets.trashed_at IS NULL AND datasets.purge_pending = 0 AND dataset_tags.tag_id IN ($marks) ORDER BY datasets.name",
+                    params.view_of(),
+                )?
+            } catch {
+                e => fail hub.util.err_sql(e),
+            }
+        },
+    }
+    let links: Vec<DatasetTagLink> = try {
+        sql.query_as<DatasetTagLink>(
+            "SELECT dataset_tags.dataset_id AS dataset_id, tags.path AS path FROM dataset_tags JOIN tags ON tags.id = dataset_tags.tag_id ORDER BY tags.path",
+            [],
+        )?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let tags_by_id: Map<str, Vec<str>> = Map.new()
+    for lnk in links {
+        let list = tags_by_id.lookup(lnk.dataset_id) ?? []
+        list.push(lnk.path.clone())
+        tags_by_id.insert(lnk.dataset_id.clone(), move list)
+    }
+    let out: Vec<DatasetView> = []
+    for r in rows {
+        let t = tags_by_id.lookup(r.id) ?? []
+        out.push(row_to_view(r, t)?)
+    }
+    out
+}
+
+pub fn list_trash() -> Vec<DatasetView> needs { sql.Db } fails { hub.util.HubError } {
+    let rows: Vec<DatasetSqlRow> = try {
+        sql.query_as<DatasetSqlRow>("SELECT * FROM datasets WHERE trashed_at IS NOT NULL AND purge_pending = 0 ORDER BY name", [])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let out: Vec<DatasetView> = []
+    for r in rows {
+        let t = paths_for_dataset(r.id)?
+        out.push(row_to_view(r, t)?)
+    }
+    out
+}
+
+pub fn get_by_id(dataset_id: str) -> DatasetView needs { sql.Db } fails { hub.util.HubError } {
+    let row_opt: Option<DatasetSqlRow> = try {
+        sql.query_opt<DatasetSqlRow>("SELECT * FROM datasets WHERE id = ? AND purge_pending = 0", [sql.text(dataset_id)])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let .Some(row) = row_opt else {
+        fail hub.util.err_not_found("unknown dataset: $dataset_id")
+    }
+    let t = paths_for_dataset(row.id)?
+    row_to_view(row, t)?
+}
+
+pub fn dataset_name_exists(name: str) -> bool needs { sql.Db } fails { hub.util.HubError } {
+    let cnt: i64 = try {
+        sql.scalar<i64>("SELECT count(*) FROM datasets WHERE name = ?", [sql.text(name)])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    cnt > 0
+}
+
+pub fn add_tags_by_id(dataset_id: str, paths: Vec<str>) -> DatasetView needs { sql.Db } fails { hub.util.HubError } {
+    let _ = get_by_id(dataset_id)?
+    let tag_ids: Vec<str> = []
+    for p in paths {
+        tag_ids.push(require_tag(p)?.id.clone())
+    }
+    for tid in tag_ids {
+        try {
+            let _ = sql.exec("INSERT OR IGNORE INTO dataset_tags (dataset_id, tag_id) VALUES (?, ?)", [sql.text(dataset_id), sql.text(tid)])?
+        } catch {
+            e => fail hub.util.err_sql(e),
+        }
+    }
+    get_by_id(dataset_id)?
+}
+
+pub fn remove_tags_by_id(dataset_id: str, paths: Vec<str>) -> DatasetView needs { sql.Db } fails { hub.util.HubError } {
+    let _ = get_by_id(dataset_id)?
+    let tag_ids: Vec<str> = []
+    for p in paths {
+        tag_ids.push(require_tag(p)?.id.clone())
+    }
+    for tid in tag_ids {
+        try {
+            let _ = sql.exec("DELETE FROM dataset_tags WHERE dataset_id = ? AND tag_id = ?", [sql.text(dataset_id), sql.text(tid)])?
+        } catch {
+            e => fail hub.util.err_sql(e),
+        }
+    }
+    get_by_id(dataset_id)?
+}
+
+pub fn trash_dataset(dataset_id: str) needs { sql.Db, std.sys.Clock } fails { hub.util.HubError } {
+    let _ = get_by_id(dataset_id)?
+    let ts = hub.util.now_iso()
+    try {
+        let _ = sql.exec("UPDATE datasets SET trashed_at = COALESCE(trashed_at, ?) WHERE id = ?", [sql.text(ts), sql.text(dataset_id)])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+}
+
+pub fn restore_dataset(dataset_id: str) needs { sql.Db } fails { hub.util.HubError } {
+    let changed: i64 = try {
+        sql.exec("UPDATE datasets SET trashed_at = NULL WHERE id = ? AND purge_pending = 0", [sql.text(dataset_id)])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    if changed == 0 {
+        fail hub.util.err_not_found("unknown dataset: $dataset_id")
+    }
+}
+
+pub fn purge_dataset(dataset_id: str) needs { sql.Db } fails { hub.util.HubError } {
+    let row_opt: Option<DatasetSqlRow> = try {
+        sql.query_opt<DatasetSqlRow>("SELECT * FROM datasets WHERE id = ?", [sql.text(dataset_id)])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let .Some(row) = row_opt else { return }
+    if row.trashed_at.is_none() {
+        fail hub.util.err_unprocessable("dataset must be in trash before permanent deletion")
+    }
+    let inf_dep: i64 = try {
+        sql.scalar<i64>(
+            "SELECT count(*) FROM inference_run_datasets d JOIN inference_runs r ON r.id = d.run_id WHERE d.dataset_id = ? AND r.state IN ('queued', 'running', 'interrupted', 'canceling')",
+            [sql.text(dataset_id)],
+        )?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    if inf_dep > 0 {
+        fail hub.util.err_conflict("dataset is required by an unfinished inference run")
+    }
+    let eval_dep: i64 = try {
+        sql.scalar<i64>(
+            "SELECT count(*) FROM evaluation_run_datasets d JOIN evaluation_runs r ON r.id = d.run_id WHERE d.dataset_id = ? AND r.state IN ('queued', 'running', 'interrupted', 'canceling')",
+            [sql.text(dataset_id)],
+        )?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    if eval_dep > 0 {
+        fail hub.util.err_conflict("dataset is required by an unfinished evaluation run")
+    }
+    try {
+        let _ = sql.exec("UPDATE import_jobs SET dataset_id = NULL WHERE dataset_id = ?", [sql.text(dataset_id)])?
+        let _ = sql.exec("DELETE FROM processor_provenance WHERE dataset_id = ?", [sql.text(dataset_id)])?
+        let _ = sql.exec("DELETE FROM dataset_output_formats WHERE dataset_id = ?", [sql.text(dataset_id)])?
+        let _ = sql.exec("DELETE FROM dataset_tags WHERE dataset_id = ?", [sql.text(dataset_id)])?
+        let _ = sql.exec("DELETE FROM dataset_rows WHERE dataset_id = ?", [sql.text(dataset_id)])?
+        let _ = sql.exec("DELETE FROM datasets WHERE id = ?", [sql.text(dataset_id)])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+}
+
+pub fn get_processor(dataset_id: str) -> Option<std.json.Value> needs { sql.Db } fails { hub.util.HubError } {
+    let _ = get_by_id(dataset_id)?
+    let row_opt: Option<PayloadRow> = try {
+        sql.query_opt<PayloadRow>("SELECT payload FROM processor_provenance WHERE dataset_id = ?", [sql.text(dataset_id)])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    match row_opt {
+        .None => .None,
+        .Some(r) => .Some(hub.util.parse_json_str(r.payload)?),
+    }
+}
+
+pub fn load_dataset_rows(dataset_id: str, offset: i64, limit: i64) -> Vec<StoredRow> needs { sql.Db } fails { hub.util.HubError } {
+    let _ = get_by_id(dataset_id)?
+    let sql_rows: Vec<DatasetRowSql> = try {
+        sql.query_as<DatasetRowSql>(
+            "SELECT ordinal, source_index, conversation, expected_output, extras, tools, segments FROM dataset_rows WHERE dataset_id = ? ORDER BY ordinal LIMIT ? OFFSET ?",
+            [sql.text(dataset_id), sql.int(limit), sql.int(offset)],
+        )?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let out: Vec<StoredRow> = []
+    for r in sql_rows {
+        let conv_v = hub.util.parse_json_str(r.conversation)?
+        let expected_v: Option<std.json.Value> = match r.expected_output {
+            .Some(es) => .Some(hub.util.parse_json_str(es)?),
+            .None => .None,
+        }
+        let extras_v = hub.util.parse_json_str(r.extras)?
+        let tools_v = hub.util.parse_json_str(r.tools)?
+        let seg_v = hub.util.parse_json_str(r.segments)?
+        let segs = hub.util.obj_str_map(seg_v)?
+        out.push(StoredRow {
+            ordinal: r.ordinal,
+            source_index: r.source_index,
+            example: hub.records.ProcessedExample {
+                conversation: hub.util.list_items(conv_v),
+                expected_output: expected_v,
+                tools: hub.util.list_items(tools_v),
+                extras: extras_v,
+                segments: segs,
+            },
+        })
+    }
+    out
+}
+
+pub fn examples_page_json(dataset_id: str, offset: i64, limit: i64) -> std.json.Value needs { sql.Db } fails { hub.util.HubError } {
+    let rec = get_by_id(dataset_id)?
+    let rows = load_dataset_rows(dataset_id, offset, limit)?
+    let ex_list: Vec<std.json.Value> = []
+    for r in rows {
+        ex_list.push(r.example.to_json_value())
+    }
+    let o = std.json.object()
+    o.push("total", hub.util.j_int(rec.rows_kept))
+    o.push("offset", hub.util.j_int(offset))
+    o.push("limit", hub.util.j_int(limit))
+    o.push("examples", hub.util.j_list(ex_list))
+    o.finish()
+}
+
+pub fn register_dataset(
+    name: str,
+    processor_id: str,
+    source_type: str,
+    repo_id: Option<str>,
+    config: Option<str>,
+    split: Option<str>,
+    revision: Option<str>,
+    resolved_sha: Option<str>,
+    row_limit: Option<i64>,
+    rows_loaded: i64,
+    rows_dropped: i64,
+    segment_keys: Vec<str>,
+    tags: Vec<str>,
+    examples: Vec<hub.records.ProcessedExample>,
+    provenance: Option<std.json.Value>,
+    output_format: Option<std.json.Value>,
+    explicit_id: Option<str>,
+    import_id: Option<str>,
+) -> DatasetView needs { sql.Db, std.sys.Clock, std.sys.Random } fails { hub.util.HubError } {
+    if name.len() == 0 {
+        fail hub.util.err_unprocessable("dataset name must not be empty")
+    }
+    if examples.len() == 0 {
+        fail hub.util.err_diag(422, hub.util.Diagnostic { category: "validation", message: "The processor kept zero rows." })
+    }
+    let checked_segs = hub.records.validate_segment_declaration(segment_keys)?
+    if dataset_name_exists(name)? {
+        fail hub.util.err_conflict("A dataset with this name already exists.")
+    }
+    let tag_ids: Vec<str> = []
+    for t in tags {
+        tag_ids.push(require_tag(t)?.id.clone())
+    }
+    let dataset_id = match explicit_id {
+        .Some(eid) => eid,
+        .None => hub.util.uuid_v4(),
+    }
+    let ts = hub.util.now_iso()
+    let rows_kept: i64 = examples.len().to_i64()
+
+    try {
+        let _ = sql.exec(
+            "INSERT INTO datasets (id, name, created_at, processor_id, source_type, repo_id, config, split, revision, resolved_sha, row_limit, rows_loaded, rows_kept, rows_dropped, segment_keys, snapshot_format_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 2)",
+            [
+                sql.text(dataset_id),
+                sql.text(name),
+                sql.text(ts),
+                sql.text(processor_id),
+                sql.text(source_type),
+                fn_opt_sql_str(repo_id),
+                fn_opt_sql_str(config),
+                fn_opt_sql_str(split),
+                fn_opt_sql_str(revision),
+                fn_opt_sql_str(resolved_sha),
+                match row_limit { .Some(l) => sql.int(l), .None => sql.null() },
+                sql.int(rows_loaded),
+                sql.int(rows_kept),
+                sql.int(rows_dropped),
+                sql.text(hub.util.j_str_list(checked_segs).encode()),
+            ],
+        )?
+        for ord in 0..examples.len() {
+            let ex = examples[ord].clone()
+            let conv_s = hub.util.j_list(ex.conversation).encode()
+            let exp_val: sql.Val = match ex.expected_output {
+                .Some(ev) => sql.text(ev.encode()),
+                .None => sql.null(),
+            }
+            let ext_s = ex.extras.encode()
+            let tools_s = hub.util.j_list(ex.tools).encode()
+            let seg_o = std.json.object()
+            let sks: Vec<str> = []
+            ex.segments.for_each { k, _ => sks.push(k.clone()) }
+            sks.sort()
+            for sk in sks {
+                if ex.segments.get_view(sk) is .Some(sv) {
+                    seg_o.push(sk, hub.util.j_str(sv.to_owned()))
+                }
+            }
+            let _ = sql.exec(
+                "INSERT INTO dataset_rows (dataset_id, ordinal, source_index, conversation, expected_output, extras, tools, segments) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    sql.text(dataset_id),
+                    sql.int(ord.to_i64()),
+                    sql.int(ord.to_i64()),
+                    sql.text(conv_s),
+                    exp_val,
+                    sql.text(ext_s),
+                    sql.text(tools_s),
+                    sql.text(seg_o.finish().encode()),
+                ],
+            )?
+        }
+        for tid in tag_ids {
+            let _ = sql.exec("INSERT OR IGNORE INTO dataset_tags (dataset_id, tag_id) VALUES (?, ?)", [sql.text(dataset_id), sql.text(tid)])?
+        }
+        if output_format is .Some(ofv) {
+            let _ = sql.exec("INSERT INTO dataset_output_formats (dataset_id, payload) VALUES (?, ?)", [sql.text(dataset_id), sql.text(ofv.encode())])?
+        }
+        if provenance is .Some(pv) {
+            let _ = sql.exec("INSERT INTO processor_provenance (dataset_id, payload) VALUES (?, ?)", [sql.text(dataset_id), sql.text(pv.encode())])?
+        }
+        if import_id is .Some(iid) {
+            let _ = sql.exec(
+                "UPDATE import_jobs SET state = 'succeeded', phase = 'completed', dataset_id = ?, rows_loaded = ?, rows_kept = ?, rows_dropped = ?, updated_at = ?, error = NULL WHERE id = ? AND state = 'running' AND candidate_dataset_id = ?",
+                [sql.text(dataset_id), sql.int(rows_loaded), sql.int(rows_kept), sql.int(rows_dropped), sql.text(ts), sql.text(iid), sql.text(dataset_id)],
+            )?
+        }
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    get_by_id(dataset_id)?
+}
+
+pub fn register_dataset_with_indices(
+    name: str,
+    processor_id: str,
+    source_type: str,
+    repo_id: Option<str>,
+    config: Option<str>,
+    split: Option<str>,
+    revision: Option<str>,
+    resolved_sha: Option<str>,
+    row_limit: Option<i64>,
+    rows_loaded: i64,
+    rows_dropped: i64,
+    segment_keys: Vec<str>,
+    tags: Vec<str>,
+    indexed_examples: Vec<(i64, hub.records.ProcessedExample)>,
+    provenance: Option<std.json.Value>,
+    output_format: Option<std.json.Value>,
+    explicit_id: Option<str>,
+    import_id: Option<str>,
+) -> DatasetView needs { sql.Db, std.sys.Clock, std.sys.Random } fails { hub.util.HubError } {
+    if name.len() == 0 {
+        fail hub.util.err_unprocessable("dataset name must not be empty")
+    }
+    if indexed_examples.len() == 0 {
+        fail hub.util.err_diag(422, hub.util.Diagnostic { category: "validation", message: "The processor kept zero rows." })
+    }
+    let checked_segs = hub.records.validate_segment_declaration(segment_keys)?
+    if dataset_name_exists(name)? {
+        fail hub.util.err_conflict("A dataset with this name already exists.")
+    }
+    let tag_ids: Vec<str> = []
+    for t in tags {
+        tag_ids.push(require_tag(t)?.id.clone())
+    }
+    let dataset_id = match explicit_id {
+        .Some(eid) => eid,
+        .None => hub.util.uuid_v4(),
+    }
+    let ts = hub.util.now_iso()
+    let rows_kept: i64 = indexed_examples.len().to_i64()
+
+    try {
+        let _ = sql.exec(
+            "INSERT INTO datasets (id, name, created_at, processor_id, source_type, repo_id, config, split, revision, resolved_sha, row_limit, rows_loaded, rows_kept, rows_dropped, segment_keys, snapshot_format_version) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 2)",
+            [
+                sql.text(dataset_id),
+                sql.text(name),
+                sql.text(ts),
+                sql.text(processor_id),
+                sql.text(source_type),
+                fn_opt_sql_str(repo_id),
+                fn_opt_sql_str(config),
+                fn_opt_sql_str(split),
+                fn_opt_sql_str(revision),
+                fn_opt_sql_str(resolved_sha),
+                match row_limit { .Some(l) => sql.int(l), .None => sql.null() },
+                sql.int(rows_loaded),
+                sql.int(rows_kept),
+                sql.int(rows_dropped),
+                sql.text(hub.util.j_str_list(checked_segs).encode()),
+            ],
+        )?
+        for ord in 0..indexed_examples.len() {
+            let src_idx = indexed_examples[ord].0
+            let ex = indexed_examples[ord].1.clone()
+            let conv_s = hub.util.j_list(ex.conversation).encode()
+            let exp_val: sql.Val = match ex.expected_output {
+                .Some(ev) => sql.text(ev.encode()),
+                .None => sql.null(),
+            }
+            let ext_s = ex.extras.encode()
+            let tools_s = hub.util.j_list(ex.tools).encode()
+            let seg_o = std.json.object()
+            let sks: Vec<str> = []
+            ex.segments.for_each { k, _ => sks.push(k.clone()) }
+            sks.sort()
+            for sk in sks {
+                if ex.segments.get_view(sk) is .Some(sv) {
+                    seg_o.push(sk, hub.util.j_str(sv.to_owned()))
+                }
+            }
+            let _ = sql.exec(
+                "INSERT INTO dataset_rows (dataset_id, ordinal, source_index, conversation, expected_output, extras, tools, segments) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                [
+                    sql.text(dataset_id),
+                    sql.int(ord.to_i64()),
+                    sql.int(src_idx),
+                    sql.text(conv_s),
+                    exp_val,
+                    sql.text(ext_s),
+                    sql.text(tools_s),
+                    sql.text(seg_o.finish().encode()),
+                ],
+            )?
+        }
+        for tid in tag_ids {
+            let _ = sql.exec("INSERT OR IGNORE INTO dataset_tags (dataset_id, tag_id) VALUES (?, ?)", [sql.text(dataset_id), sql.text(tid)])?
+        }
+        if output_format is .Some(ofv) {
+            let _ = sql.exec("INSERT INTO dataset_output_formats (dataset_id, payload) VALUES (?, ?)", [sql.text(dataset_id), sql.text(ofv.encode())])?
+        }
+        if provenance is .Some(pv) {
+            let _ = sql.exec("INSERT INTO processor_provenance (dataset_id, payload) VALUES (?, ?)", [sql.text(dataset_id), sql.text(pv.encode())])?
+        }
+        if import_id is .Some(iid) {
+            let _ = sql.exec(
+                "UPDATE import_jobs SET state = 'succeeded', phase = 'completed', dataset_id = ?, rows_loaded = ?, rows_kept = ?, rows_dropped = ?, updated_at = ?, error = NULL WHERE id = ? AND state = 'running' AND candidate_dataset_id = ?",
+                [sql.text(dataset_id), sql.int(rows_loaded), sql.int(rows_kept), sql.int(rows_dropped), sql.text(ts), sql.text(iid), sql.text(dataset_id)],
+            )?
+        }
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    get_by_id(dataset_id)?
+}
+
+priv fn fn_opt_sql_str(opt: Option<str>) -> sql.Val {
+    match opt {
+        .Some(s) => sql.text(s),
+        .None => sql.null(),
+    }
+}

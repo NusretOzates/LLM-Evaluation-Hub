@@ -1,0 +1,935 @@
+namespace hub.imports
+
+pub const PROCESSOR_CONTRACT_VERSION: str = "2"
+pub const RUNTIME_POLICY_VERSION: str = "1"
+pub const MAX_ROWS: i64 = 10_000
+pub const SAMPLE_ROWS: i64 = 10
+priv const MAX_SAMPLE_BYTES: u64 = 10 * 1_048_576
+priv const MAX_AGGREGATE_BYTES: u64 = 128 * 1_048_576
+
+@derive(sql.Row)
+priv struct PreviewRowSql {
+    pub id: str
+    pub spec: str
+    pub expires_at: str
+}
+
+@derive(sql.Row)
+priv struct JobRowSql {
+    pub id: str
+    pub name: str
+    pub state: str
+    pub phase: str
+    pub rows_loaded: i64
+    pub rows_kept: i64
+    pub rows_dropped: i64
+    pub created_at: str
+    pub updated_at: str
+    pub dataset_id: Option<str>
+    pub error: Option<str>
+    pub spec: str
+    pub candidate_dataset_id: str
+    pub idempotency_key: str
+}
+
+pub struct SourceSpec {
+    pub kind: str
+    pub repo_id: str
+    pub config: Option<str>
+    pub split: str
+    pub revision: str
+}
+
+pub fn SourceSpec.to_json_value(s: SourceSpec) -> std.json.Value {
+    let o = std.json.object()
+    o.push("kind", hub.util.j_str(s.kind))
+    o.push("repo_id", hub.util.j_str(s.repo_id))
+    o.push("config", hub.util.j_opt_str(s.config))
+    o.push("split", hub.util.j_str(s.split))
+    o.push("revision", hub.util.j_str(s.revision))
+    o.finish()
+}
+
+pub fn parse_source_spec(v: std.json.Value) -> SourceSpec fails { hub.util.HubError } {
+    if !v.is_object() {
+        fail hub.util.err_diag(422, hub.util.Diagnostic { category: "validation", message: "Invalid source specification." })
+    }
+    let allowed: [str; 5] = ["kind", "repo_id", "config", "split", "revision"]
+    hub.util.obj_forbid_unknown(v, allowed)?
+    let kind = hub.util.obj_opt_str(v, "kind")? ?? "hf_dataset"
+    if kind != "hf_dataset" {
+        fail hub.util.err_diag(422, hub.util.Diagnostic { category: "validation", message: "Unsupported source kind." })
+    }
+    let repo_id = hub.util.obj_req_str(v, "repo_id")?
+    if !hub.util.validate_hf_repo_id(repo_id) {
+        fail hub.util.err_diag(422, hub.util.Diagnostic { category: "source", message: "Use a Hugging Face dataset repository ID." })
+    }
+    let config = hub.util.obj_opt_str(v, "config")?
+    let split = hub.util.obj_opt_str(v, "split")? ?? "train"
+    if split.len() == 0 || split != split.trim() || split.contains("[") || split.contains("]") || split.contains(":") || split.contains("/") || split.contains("\\") {
+        fail hub.util.err_diag(422, hub.util.Diagnostic { category: "validation", message: "Use a plain split name such as train." })
+    }
+    let revision = hub.util.obj_opt_str(v, "revision")? ?? "main"
+    if revision.trim().len() == 0 {
+        fail hub.util.err_diag(422, hub.util.Diagnostic { category: "validation", message: "Revision must not be empty." })
+    }
+    SourceSpec { kind, repo_id, config, split, revision }
+}
+
+// ============================================================================
+// Source Adapter Service (HuggingFace Live & Synthetic E2E)
+// ============================================================================
+
+pub service SourceAdapter {
+    fn resolve(source: SourceSpec) -> str fails { hub.util.HubError }
+    fn fetch_rows(source: SourceSpec, resolved_sha: str, limit: i64) -> Vec<std.json.Value> fails { hub.util.HubError }
+}
+
+pub layer HuggingFaceSource: SourceAdapter needs { http.Client, std.sys.Env } {
+    fn resolve(source: SourceSpec) -> str fails { hub.util.HubError } {
+        hf_resolve(source)?
+    }
+    fn fetch_rows(source: SourceSpec, resolved_sha: str, limit: i64) -> Vec<std.json.Value> fails { hub.util.HubError } {
+        hf_fetch_rows(source, resolved_sha, limit)?
+    }
+}
+
+pub layer SyntheticE2eSource: SourceAdapter needs { std.sys.Clock } {
+    fn resolve(source: SourceSpec) -> str fails { hub.util.HubError } {
+        if source.repo_id != "fixtures/cases"
+            && source.repo_id != "fixtures/later-error"
+            && source.repo_id != "fixtures/slow"
+            && source.repo_id != "fixtures/sample-delay"
+        {
+            fail hub.util.err_diag(422, hub.util.Diagnostic {
+                category: "source",
+                message: "Use one of the local browser test repositories.",
+            })
+        }
+        let parts = source.repo_id.split("/")
+        let tail = parts[parts.len() - 1]
+        "synthetic-$tail-sha"
+    }
+
+    fn fetch_rows(source: SourceSpec, resolved_sha: str, limit: i64) -> Vec<std.json.Value> fails { hub.util.HubError } {
+        let _ = resolved_sha
+        let out: Vec<std.json.Value> = []
+        if source.repo_id == "fixtures/sample-delay" {
+            if limit <= 10 { std.sys.Clock.sleep(std.time.millis(1000)) }
+            let n = std.num.min<i64>(3, limit)
+            for i in 0..n { out.push(synthetic_row(i)) }
+            return out
+        }
+        if source.repo_id == "fixtures/later-error" {
+            let n = std.num.min<i64>(if limit > 10 { 4 } else { 3 }, limit)
+            for i in 0..n {
+                if i == 3 {
+                    let bad_tool = std.json.object()
+                    bad_tool.push("type", hub.util.j_str("not-a-function"))
+                    let r = hub.util.obj_set(synthetic_row(3), "tools", hub.util.j_list([bad_tool.finish()]))
+                    out.push(r)
+                } else {
+                    out.push(synthetic_row(i))
+                }
+            }
+            return out
+        }
+        if source.repo_id == "fixtures/slow" {
+            let count = if limit <= 10 { 3i64 } else { 30i64 }
+            let n = std.num.min<i64>(count, limit)
+            for i in 0..n {
+                if limit > 10 && i >= 3 { std.sys.Clock.sleep(std.time.millis(100)) }
+                out.push(synthetic_row(i))
+            }
+            return out
+        }
+        let n = std.num.min<i64>(3, limit)
+        for i in 0..n { out.push(synthetic_row(i)) }
+        out
+    }
+}
+
+priv fn synthetic_row(index: i64) -> std.json.Value {
+    let texts: [str; 3] = ["Siparişimin durumu nedir?", "Find this product.", "Merhaba!"]
+    let text = texts[(index % 3).to_u64()]
+    let tools: Vec<std.json.Value> = if index == 0 {
+        let oid = std.json.object()
+        oid.push("type", hub.util.j_str("string"))
+        let props = std.json.object()
+        props.push("order_id", oid.finish())
+        let params = std.json.object()
+        params.push("type", hub.util.j_str("object"))
+        params.push("properties", props.finish())
+        params.push("required", hub.util.j_str_list(["order_id"]))
+        params.push("additionalProperties", hub.util.j_bool(false))
+        let f = std.json.object()
+        f.push("name", hub.util.j_str("lookup_order"))
+        f.push("description", hub.util.j_str("Look up an order by identifier."))
+        f.push("strict", hub.util.j_bool(true))
+        f.push("parameters", params.finish())
+        let t = std.json.object()
+        t.push("type", hub.util.j_str("function"))
+        t.push("function", f.finish())
+        [t.finish()]
+    } else if index == 1 {
+        let q = std.json.object()
+        q.push("type", hub.util.j_str("string"))
+        let props = std.json.object()
+        props.push("query", q.finish())
+        let params = std.json.object()
+        params.push("type", hub.util.j_str("object"))
+        params.push("properties", props.finish())
+        params.push("required", hub.util.j_str_list(["query"]))
+        let f = std.json.object()
+        f.push("name", hub.util.j_str("search_catalog"))
+        f.push("description", hub.util.j_str("Search the product catalog."))
+        f.push("parameters", params.finish())
+        let t = std.json.object()
+        t.push("type", hub.util.j_str("function"))
+        t.push("function", f.finish())
+        [t.finish()]
+    } else {
+        []
+    }
+    let o = std.json.object()
+    o.push("text", hub.util.j_str(text))
+    o.push("label", hub.util.j_str("Expected answer ${index + 1}"))
+    o.push("language", hub.util.j_str(if index == 0 || index == 2 { "tr" } else { "en" }))
+    o.push("difficulty", hub.util.j_str(if index == 1 { "advanced" } else { "basic" }))
+    o.push("tools", hub.util.j_list(tools))
+    o.finish()
+}
+
+priv fn hf_get_json(url: str) -> std.json.Value needs { http.Client, std.sys.Env } fails { hub.util.HubError } {
+    let req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { connect_ms: 10_000, headers_ms: 20_000, total_ms: 30_000, idle_ms: 20_000 })
+        .with_max_response_bytes(16 * 1_048_576)
+    if std.sys.Env.var("HF_TOKEN") is .Some(tok) && tok.len() > 0 {
+        let ar = try req.clone().with_bearer(tok)
+        if ar is .Ok(authed) { req = authed }
+    }
+    let resp: http.ClientResponse = try {
+        http.Client.execute(req)?
+    } catch {
+        _ => fail hub.util.err_diag(422, hub.util.Diagnostic {
+            category: "source",
+            message: "Unable to contact Hugging Face Hub.",
+        }),
+    }
+    if resp.status < 200 || resp.status >= 300 {
+        fail hub.util.err_diag(422, hub.util.Diagnostic {
+            category: "source",
+            message: "Unable to resolve the Hugging Face dataset revision.",
+        })
+    }
+    let txt = try { std.bytes.to_str(resp.body.view_of())? } catch { _ => fail hub.util.err_diag(422, hub.util.Diagnostic { category: "source", message: "Invalid UTF-8 from Hugging Face." }) }
+    hub.util.parse_json_str(txt)?
+}
+
+priv fn hf_resolve(source: SourceSpec) -> str needs { http.Client, std.sys.Env } fails { hub.util.HubError } {
+    let rev_enc: str = ""
+    std.url.encode_component(mut rev_enc, source.revision)
+    let url = "https://huggingface.co/api/datasets/${source.repo_id}/revision/$rev_enc"
+    let info = hf_get_json(url)?
+    let .Some(sha) = hub.util.obj_str(info, "sha") else {
+        fail hub.util.err_diag(422, hub.util.Diagnostic {
+            category: "source",
+            message: "Unable to resolve the Hugging Face dataset revision.",
+        })
+    }
+    if sha.len() == 0 {
+        fail hub.util.err_diag(422, hub.util.Diagnostic {
+            category: "source",
+            message: "Unable to resolve the Hugging Face dataset revision.",
+        })
+    }
+    sha
+}
+
+priv fn hf_fetch_rows(source: SourceSpec, resolved_sha: str, limit: i64) -> Vec<std.json.Value> needs { http.Client, std.sys.Env } fails { hub.util.HubError } {
+    let _ = resolved_sha
+    let ds_enc: str = ""
+    std.url.encode_component(mut ds_enc, source.repo_id)
+    let config_name: str = match source.config {
+        .Some(c) => c,
+        .None => {
+            let splits_json = hf_get_json("https://datasets-server.huggingface.co/splits?dataset=$ds_enc")?
+            let resolved_cfg: str = "default"
+            if hub.util.obj_get(splits_json, "splits") is .Some(sv) {
+                for item in hub.util.list_items(sv) {
+                    if hub.util.obj_str(item, "split") is .Some(sp) && sp == source.split {
+                        if hub.util.obj_str(item, "config") is .Some(cn) {
+                            resolved_cfg = cn
+                            break
+                        }
+                    }
+                }
+            }
+            resolved_cfg
+        },
+    }
+    let cfg_enc: str = ""
+    std.url.encode_component(mut cfg_enc, config_name)
+    let split_enc: str = ""
+    std.url.encode_component(mut split_enc, source.split)
+
+    let rows: Vec<std.json.Value> = []
+    let offset: i64 = 0
+    while offset < limit {
+        let batch_len = std.num.min<i64>(100, limit - offset)
+        let url = "https://datasets-server.huggingface.co/rows?dataset=$ds_enc&config=$cfg_enc&split=$split_enc&offset=$offset&length=$batch_len"
+        let page = hf_get_json(url)?
+        let .Some(rows_v) = hub.util.obj_get(page, "rows") else { break }
+        let items = hub.util.list_items(rows_v)
+        if items.len() == 0 { break }
+        for item in items {
+            if hub.util.obj_get(item, "row") is .Some(rv) && rv.is_object() {
+                let _ = hub.util.validate_json_budget(rv, "source")?
+                rows.push(rv)
+            }
+        }
+        offset += items.len().to_i64()
+        if items.len().to_i64() < batch_len { break }
+    }
+    rows
+}
+
+// ============================================================================
+// Sample Cache & Preview
+// ============================================================================
+
+pub struct CachedSample {
+    pub id: str
+    pub source: SourceSpec
+    pub resolved_sha: str
+    pub row_limit: i64
+    pub rows: Vec<std.json.Value>
+    pub columns: std.json.Value
+    pub expires_at: str
+}
+
+pub struct SampleCache {
+    pub order: Vec<str>
+    pub items: Map<str, CachedSample>
+}
+
+pub fn SampleCache.new() -> SampleCache {
+    SampleCache { order: [], items: Map.new() }
+}
+
+pub fn sources_view_json() -> std.json.Value {
+    let sc = std.json.object()
+    sc.push("kind", hub.util.j_str("hf_dataset"))
+    sc.push("label", hub.util.j_str("Hugging Face"))
+    let lim = std.json.object()
+    lim.push("max_rows", hub.util.j_int(MAX_ROWS))
+    lim.push("sample_rows", hub.util.j_int(SAMPLE_ROWS))
+    lim.push("max_source_bytes", hub.util.j_u64(hub.util.MAX_SOURCE_BYTES))
+    let o = std.json.object()
+    o.push("sources", hub.util.j_list([sc.finish()]))
+    o.push("limits", lim.finish())
+    o.finish()
+}
+
+pub fn create_sample(
+    cache: Shared<Mutex<SampleCache>>,
+    body: std.json.Value,
+) -> std.json.Value needs { SourceAdapter, std.sys.Clock, std.sys.Random } fails { hub.util.HubError } {
+    if !body.is_object() {
+        fail hub.util.err_diag(422, hub.util.Diagnostic { category: "validation", message: "Invalid sample request." })
+    }
+    let allowed: [str; 2] = ["source", "row_limit"]
+    hub.util.obj_forbid_unknown(body, allowed)?
+    let .Some(src_v) = hub.util.obj_get(body, "source") else {
+        fail hub.util.err_diag(422, hub.util.Diagnostic { category: "validation", message: "Missing source." })
+    }
+    let source = parse_source_spec(src_v)?
+    let row_limit: i64 = hub.util.obj_i64(body, "row_limit") ?? MAX_ROWS
+    if row_limit < 1 || row_limit > MAX_ROWS {
+        fail hub.util.err_diag(422, hub.util.Diagnostic { category: "validation", message: "row_limit out of range." })
+    }
+
+    let sha = SourceAdapter.resolve(source)?
+    let sample_limit = std.num.min<i64>(row_limit, SAMPLE_ROWS)
+    let raw_rows = SourceAdapter.fetch_rows(source, sha, sample_limit)?
+
+    let rows: Vec<std.json.Value> = []
+    let total_bytes: u64 = 0
+    let col_types: Map<str, Set<str>> = Map.new()
+    for r in raw_rows {
+        total_bytes += hub.util.validate_json_budget(r, "source")?
+        if total_bytes > MAX_SAMPLE_BYTES {
+            fail hub.util.err_diag(422, hub.util.Diagnostic { category: "resource_limit", message: "Source sample exceeds its 10 MiB limit." })
+        }
+        for pair in hub.util.obj_entries(r) {
+            let tname = json_type_label(pair.1)
+            let tset = col_types.lookup(pair.0) ?? Set.new()
+            let _ = tset.insert(tname)
+            col_types.insert(pair.0.clone(), move tset)
+        }
+        rows.push(r.clone())
+    }
+
+    let col_names: Vec<str> = []
+    col_types.for_each { k, _ => col_names.push(k.clone()) }
+    col_names.sort()
+    let cols_arr: Vec<std.json.Value> = []
+    for cn in col_names {
+        let tlist: Vec<str> = []
+        if col_types.lookup(cn) is .Some(ts) {
+            for t in ts.items_view() { tlist.push(t.clone()) }
+        }
+        tlist.sort()
+        let co = std.json.object()
+        co.push("name", hub.util.j_str(cn))
+        co.push("types", hub.util.j_str_list(tlist))
+        cols_arr.push(co.finish())
+    }
+    let columns_v = hub.util.j_list(cols_arr)
+    let sample_id = hub.util.uuid_v4()
+    let expires_at = hub.util.future_iso(3600)
+
+    let entry = CachedSample {
+        id: sample_id.clone(),
+        source: source.clone(),
+        resolved_sha: sha.clone(),
+        row_limit,
+        rows: rows.clone(),
+        columns: columns_v.clone(),
+        expires_at: expires_at.clone(),
+    }
+    Shared.with_mutex(cache) { mut c =>
+        c.items.insert(sample_id.clone(), entry.clone())
+        c.order.push(sample_id.clone())
+        while c.order.len() > 10 {
+            let old = c.order[0].clone()
+            let next_order: Vec<str> = []
+            for idx in 1..c.order.len() { next_order.push(c.order[idx].clone()) }
+            c.order = next_order
+            let _ = c.items.remove(old)
+        }
+    }
+
+    let o = std.json.object()
+    o.push("id", hub.util.j_str(sample_id))
+    o.push("source", source.to_json_value())
+    o.push("resolved_sha", hub.util.j_str(sha))
+    o.push("row_limit", hub.util.j_int(row_limit))
+    o.push("rows", hub.util.j_list(rows))
+    o.push("columns", columns_v)
+    o.push("expires_at", hub.util.j_str(expires_at))
+    o.finish()
+}
+
+priv fn json_type_label(v: std.json.Value) -> str {
+    match v {
+        .Null => "null",
+        .Bool { .. } => "bool",
+        .Number { .. } => if v.as_i64().is_some() { "int" } else { "float" },
+        .Str { .. } => "str",
+        .List { .. } => "list",
+        .Object { .. } => "dict",
+    }
+}
+
+pub fn run_preview(
+    cache: Shared<Mutex<SampleCache>>,
+    body: std.json.Value,
+) -> std.json.Value needs { sql.Db, std.sys.Clock, std.sys.Random } fails { hub.util.HubError } {
+    if !body.is_object() {
+        fail hub.util.err_diag(422, hub.util.Diagnostic { category: "validation", message: "Invalid preview request." })
+    }
+    let allowed: [str; 2] = ["sample_id", "source_code"]
+    hub.util.obj_forbid_unknown(body, allowed)?
+    let sample_id = hub.util.obj_req_str(body, "sample_id")?
+    let source_code = hub.util.obj_req_str(body, "source_code")?
+    if source_code.len() == 0 || source_code.len() > hub.util.MAX_SOURCE_BYTES {
+        fail hub.util.err_diag(422, hub.util.Diagnostic { category: "resource_limit", message: "Processor source exceeds 64 KiB." })
+    }
+
+    let sample_opt: Option<CachedSample> = Shared.with_mutex(cache) { c => c.items.lookup(sample_id) }
+    let .Some(sample) = sample_opt else {
+        fail hub.util.err_diag(404, hub.util.Diagnostic { category: "not_found", message: "Source sample not found." })
+    }
+    if hub.util.is_expired(sample.expires_at) {
+        fail hub.util.err_diag(410, hub.util.Diagnostic { category: "expired", message: "Source sample expired." })
+    }
+
+    let source_hash = hub.util.sha256_hex(source_code)
+    let results: Vec<std.json.Value> = []
+    let kept: i64 = 0
+    let dropped: i64 = 0
+    let failed_any: bool = false
+    let inferred_keys: Option<Vec<str>> = .None
+
+    for idx in 0..sample.rows.len() {
+        let row = sample.rows[idx].clone()
+        let run_res: Result<std.json.Value, hub.util.HubError> = try hub.pyeval.run_entrypoint(source_code, "process", row)
+        match run_res {
+            .Err(err) => {
+                failed_any = true
+                let diag = diag_from_err(err, .Some(idx.to_i64()))
+                let ro = std.json.object()
+                ro.push("source_index", hub.util.j_u64(idx))
+                ro.push("status", hub.util.j_str("failed"))
+                ro.push("example", hub.util.j_null())
+                ro.push("error", diag)
+                results.push(ro.finish())
+            },
+            .Ok(out_val) => {
+                if out_val.is_null() {
+                    dropped += 1
+                    let ro = std.json.object()
+                    ro.push("source_index", hub.util.j_u64(idx))
+                    ro.push("status", hub.util.j_str("skipped"))
+                    ro.push("example", hub.util.j_null())
+                    ro.push("error", hub.util.j_null())
+                    results.push(ro.finish())
+                } else {
+                    let ex_res = try validate_and_check_segments(out_val, mut inferred_keys)
+                    match ex_res {
+                        .Ok(ex) => {
+                            kept += 1
+                            let ro = std.json.object()
+                            ro.push("source_index", hub.util.j_u64(idx))
+                            ro.push("status", hub.util.j_str("kept"))
+                            ro.push("example", ex.to_json_value())
+                            ro.push("error", hub.util.j_null())
+                            results.push(ro.finish())
+                        },
+                        .Err(err) => {
+                            failed_any = true
+                            let diag = diag_from_err(err, .Some(idx.to_i64()))
+                            let ro = std.json.object()
+                            ro.push("source_index", hub.util.j_u64(idx))
+                            ro.push("status", hub.util.j_str("failed"))
+                            ro.push("example", hub.util.j_null())
+                            ro.push("error", diag)
+                            results.push(ro.finish())
+                        },
+                    }
+                }
+            },
+        }
+    }
+
+    let valid: bool = kept > 0 && !failed_any
+    let expires_at = hub.util.future_iso(3600)
+    let preview_id: Option<str> = if valid { .Some(hub.util.uuid_v4()) } else { .None }
+    let seg_keys = inferred_keys ?? []
+
+    if preview_id is .Some(pid) {
+        let spec_o = std.json.object()
+        spec_o.push("source", sample.source.to_json_value())
+        spec_o.push("row_limit", hub.util.j_int(sample.row_limit))
+        spec_o.push("resolved_sha", hub.util.j_str(sample.resolved_sha))
+        spec_o.push("source_code", hub.util.j_str(source_code))
+        spec_o.push("source_hash", hub.util.j_str(source_hash))
+        spec_o.push("segment_keys", hub.util.j_str_list(seg_keys))
+        spec_o.push("tags", hub.util.j_str_list([]))
+        spec_o.push("output_format", hub.inference.default_output_format().to_json_value())
+        spec_o.push("processor_contract_version", hub.util.j_str(PROCESSOR_CONTRACT_VERSION))
+        spec_o.push("runtime_policy_version", hub.util.j_str(RUNTIME_POLICY_VERSION))
+        spec_o.push("runtime_version", hub.util.j_str(hub.pyeval.RUNTIME_VERSION))
+        try {
+            let _ = sql.exec(
+                "INSERT INTO import_previews (id, spec, expires_at) VALUES (?, ?, ?)",
+                [sql.text(pid), sql.text(spec_o.finish().encode()), sql.text(expires_at)],
+            )?
+        } catch {
+            e => fail hub.util.err_sql(e),
+        }
+    }
+
+    let out = std.json.object()
+    out.push("id", hub.util.j_opt_str(preview_id))
+    out.push("sample_id", hub.util.j_str(sample.id))
+    out.push("resolved_sha", hub.util.j_str(sample.resolved_sha))
+    out.push("source_hash", hub.util.j_str(source_hash))
+    out.push("rows", hub.util.j_list(results))
+    out.push("rows_kept", hub.util.j_int(kept))
+    out.push("rows_dropped", hub.util.j_int(dropped))
+    out.push("valid", hub.util.j_bool(valid))
+    out.push("expires_at", hub.util.j_str(expires_at))
+    out.finish()
+}
+
+priv fn validate_and_check_segments(
+    out_val: std.json.Value,
+    mut inferred_keys: Option<Vec<str>>,
+) -> hub.records.ProcessedExample fails { hub.util.HubError } {
+    let ex = hub.records.validate_example(out_val)?
+    let _ = hub.util.validate_json_budget(ex.to_json_value(), "validation")?
+    match inferred_keys {
+        .None => {
+            let keys: Vec<str> = []
+            ex.segments.for_each { k, _ => keys.push(k.clone()) }
+            keys.sort()
+            let checked = hub.records.validate_segment_declaration(keys)?
+            inferred_keys = .Some(checked)
+        },
+        .Some(expected) => {
+            hub.records.require_segments(ex, expected)?
+        },
+    }
+    ex
+}
+
+priv fn diag_from_err(err: hub.util.HubError, source_index: Option<i64>) -> std.json.Value {
+    match err.detail_json {
+        .Some(dj) => {
+            if source_index is .Some(si) {
+                hub.util.obj_set(dj, "source_index", hub.util.j_int(si))
+            } else {
+                dj.clone()
+            }
+        },
+        .None => {
+            let d = hub.util.Diagnostic {
+                category: "validation",
+                message: err.detail.clone(),
+                source_index,
+            }
+            d.to_json_value()
+        },
+    }
+}
+
+// ============================================================================
+// Import Jobs Store & Submission
+// ============================================================================
+
+priv fn job_row_to_json(row: JobRowSql) -> std.json.Value fails { hub.util.HubError } {
+    let spec_j = hub.util.parse_json_str(row.spec)?
+    let err_v: std.json.Value = match row.error {
+        .Some(es) => hub.util.parse_json_str(es)?,
+        .None => hub.util.j_null(),
+    }
+    let o = std.json.object()
+    o.push("id", hub.util.j_str(row.id))
+    o.push("name", hub.util.j_str(row.name))
+    o.push("state", hub.util.j_str(row.state))
+    o.push("phase", hub.util.j_str(row.phase))
+    o.push("rows_loaded", hub.util.j_int(row.rows_loaded))
+    o.push("rows_kept", hub.util.j_int(row.rows_kept))
+    o.push("rows_dropped", hub.util.j_int(row.rows_dropped))
+    o.push("created_at", hub.util.j_str(row.created_at))
+    o.push("updated_at", hub.util.j_str(row.updated_at))
+    o.push("dataset_id", hub.util.j_opt_str(row.dataset_id))
+    o.push("error", err_v)
+    o.push("spec", spec_j)
+    o.finish()
+}
+
+pub fn submit_import(body: std.json.Value) -> std.json.Value needs { sql.Db, std.sys.Clock, std.sys.Random } fails { hub.util.HubError } {
+    if !body.is_object() {
+        fail hub.util.err_diag(422, hub.util.Diagnostic { category: "validation", message: "Invalid import request." })
+    }
+    let allowed: [str; 5] = ["preview_id", "name", "tags", "output_format", "idempotency_key"]
+    hub.util.obj_forbid_unknown(body, allowed)?
+    let preview_id = hub.util.obj_req_str(body, "preview_id")?
+    let name = hub.util.obj_req_str(body, "name")?.trim()
+    if name.len() == 0 {
+        fail hub.util.err_diag(422, hub.util.Diagnostic { category: "validation", message: "Dataset name must not be empty." })
+    }
+    let tags = hub.util.obj_str_vec(body, "tags")?
+    let out_fmt = match hub.util.obj_get(body, "output_format") {
+        .Some(ov) => if ov.is_null() { hub.inference.default_output_format() } else { hub.inference.parse_output_format(ov)? },
+        .None => hub.inference.default_output_format(),
+    }
+    hub.inference.validate_output_format(out_fmt)?
+    let idemp_key = hub.util.obj_req_str(body, "idempotency_key")?
+    if idemp_key.len() == 0 || idemp_key.len() > 128 {
+        fail hub.util.err_diag(422, hub.util.Diagnostic { category: "validation", message: "Invalid idempotency_key." })
+    }
+
+    let prev_opt: Option<PreviewRowSql> = try {
+        sql.query_opt<PreviewRowSql>("SELECT id, spec, expires_at FROM import_previews WHERE id = ?", [sql.text(preview_id)])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let .Some(prev) = prev_opt else {
+        fail hub.util.err_diag(404, hub.util.Diagnostic { category: "not_found", message: "Processor preview not found." })
+    }
+
+    // Check idempotency replay first
+    let prior_opt: Option<JobRowSql> = try {
+        sql.query_opt<JobRowSql>("SELECT * FROM import_jobs WHERE idempotency_key = ?", [sql.text(idemp_key)])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+
+    let spec_j = hub.util.parse_json_str(prev.spec)?
+    spec_j = hub.util.obj_set(spec_j, "tags", hub.util.j_str_list(tags.clone()))
+    spec_j = hub.util.obj_set(spec_j, "output_format", out_fmt.to_json_value())
+
+    if prior_opt is .Some(prior) {
+        let prior_spec = hub.util.parse_json_str(prior.spec)?
+        if prior.name != name || !hub.util.json_equal(prior_spec, spec_j) {
+            fail hub.util.err_diag(409, hub.util.Diagnostic {
+                category: "conflict",
+                message: "Dataset name or submission key conflicts with existing work.",
+            })
+        }
+        return job_row_to_json(prior)?
+    }
+
+    if hub.util.is_expired(prev.expires_at) {
+        fail hub.util.err_diag(410, hub.util.Diagnostic { category: "expired", message: "Processor preview expired." })
+    }
+
+    let queued_cnt: i64 = try {
+        sql.scalar<i64>("SELECT count(*) FROM import_jobs WHERE state = 'queued'", [])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    if queued_cnt >= 20 {
+        fail hub.util.err_diag(429, hub.util.Diagnostic { category: "busy", message: "The import queue is full." })
+    }
+    if hub.catalog.dataset_name_exists(name)? {
+        fail hub.util.err_diag(409, hub.util.Diagnostic {
+            category: "conflict",
+            message: "Dataset name or submission key conflicts with existing work.",
+        })
+    }
+    for t in tags {
+        try {
+            let _ = hub.catalog.require_tag(t)?
+        } catch {
+            _ => fail hub.util.err_diag(422, hub.util.Diagnostic { category: "validation", message: "An import tag no longer exists." }),
+        }
+    }
+
+    let job_id = hub.util.uuid_v4()
+    let cand_id = hub.util.uuid_v4()
+    let ts = hub.util.now_iso()
+    try {
+        let _ = sql.exec(
+            "INSERT INTO import_jobs (id, name, state, phase, created_at, updated_at, spec, candidate_dataset_id, idempotency_key) VALUES (?, ?, 'queued', 'queued', ?, ?, ?, ?, ?)",
+            [sql.text(job_id), sql.text(name), sql.text(ts), sql.text(ts), sql.text(spec_j.encode()), sql.text(cand_id), sql.text(idemp_key)],
+        )?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    get_job_json(job_id)?
+}
+
+pub fn list_jobs_json() -> std.json.Value needs { sql.Db } fails { hub.util.HubError } {
+    let rows: Vec<JobRowSql> = try {
+        sql.query_as<JobRowSql>("SELECT * FROM import_jobs ORDER BY created_at DESC, id DESC", [])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let arr: Vec<std.json.Value> = []
+    for r in rows { arr.push(job_row_to_json(r)?) }
+    let o = std.json.object()
+    o.push("jobs", hub.util.j_list(arr))
+    o.finish()
+}
+
+pub fn get_job_json(job_id: str) -> std.json.Value needs { sql.Db } fails { hub.util.HubError } {
+    let row_opt: Option<JobRowSql> = try {
+        sql.query_opt<JobRowSql>("SELECT * FROM import_jobs WHERE id = ?", [sql.text(job_id)])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let .Some(row) = row_opt else {
+        fail hub.util.err_diag(404, hub.util.Diagnostic { category: "not_found", message: "Import job not found." })
+    }
+    job_row_to_json(row)?
+}
+
+pub fn cancel_job_json(job_id: str) -> std.json.Value needs { sql.Db, std.sys.Clock } fails { hub.util.HubError } {
+    let row_opt: Option<JobRowSql> = try {
+        sql.query_opt<JobRowSql>("SELECT * FROM import_jobs WHERE id = ?", [sql.text(job_id)])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let .Some(row) = row_opt else {
+        fail hub.util.err_diag(404, hub.util.Diagnostic { category: "not_found", message: "Import job not found." })
+    }
+    if row.state == "queued" || row.state == "running" {
+        let target = if row.state == "queued" { "cancelled" } else { "cancelling" }
+        let ts = hub.util.now_iso()
+        try {
+            let _ = sql.exec(
+                "UPDATE import_jobs SET state = ?, phase = ?, updated_at = ? WHERE id = ? AND state = ?",
+                [sql.text(target), sql.text(target), sql.text(ts), sql.text(job_id), sql.text(row.state)],
+            )?
+        } catch {
+            e => fail hub.util.err_sql(e),
+        }
+    }
+    get_job_json(job_id)?
+}
+
+pub fn recover_interrupted_jobs() needs { sql.Db, std.sys.Clock } fails { hub.util.HubError } {
+    let rows: Vec<JobRowSql> = try {
+        sql.query_as<JobRowSql>("SELECT * FROM import_jobs WHERE state IN ('running', 'cancelling')", [])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let ts = hub.util.now_iso()
+    for r in rows {
+        let ds_exists: i64 = try {
+            sql.scalar<i64>("SELECT count(*) FROM datasets WHERE id = ?", [sql.text(r.candidate_dataset_id)])?
+        } catch {
+            e => fail hub.util.err_sql(e),
+        }
+        let target_state = if ds_exists > 0 { "succeeded" } else { "interrupted" }
+        let target_phase = if ds_exists > 0 { "completed" } else { "interrupted" }
+        let ds_val: sql.Val = if ds_exists > 0 { sql.text(r.candidate_dataset_id) } else { sql.null() }
+        try {
+            let _ = sql.exec(
+                "UPDATE import_jobs SET state = ?, phase = ?, dataset_id = ?, updated_at = ? WHERE id = ?",
+                [sql.text(target_state), sql.text(target_phase), ds_val, sql.text(ts), sql.text(r.id)],
+            )?
+        } catch {
+            e => fail hub.util.err_sql(e),
+        }
+    }
+}
+
+// ============================================================================
+// Background Import Execution
+// ============================================================================
+
+pub fn process_one_queued_import(stop_flag: Shared<Atomic<u64>>) -> bool needs { sql.Db, SourceAdapter, std.sys.Clock, std.sys.Random } fails { hub.util.HubError } {
+    let job_opt: Option<JobRowSql> = try {
+        sql.query_opt<JobRowSql>("SELECT * FROM import_jobs WHERE state = 'queued' ORDER BY created_at ASC, id ASC LIMIT 1", [])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    let .Some(job) = job_opt else { return false }
+    let ts = hub.util.now_iso()
+    let claimed: i64 = try {
+        sql.exec("UPDATE import_jobs SET state = 'running', phase = 'processing', updated_at = ? WHERE id = ? AND state = 'queued'", [sql.text(ts), sql.text(job.id)])?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+    if claimed == 0 { return true }
+
+    let res: Result<(), hub.util.HubError> = try execute_import_job(job.clone(), stop_flag)
+    if res is .Err(err) {
+        let cur_state: str = try {
+            sql.scalar_opt<str>("SELECT state FROM import_jobs WHERE id = ?", [sql.text(job.id)])? ?? "failed"
+        } catch {
+            _ => "failed",
+        }
+        if cur_state != "succeeded" && cur_state != "failed" && cur_state != "cancelled" && cur_state != "interrupted" {
+            let stop_v: u64 = Shared.with(stop_flag) { a => a.load(std.sync.Ordering.Acquire) }
+            let target = if cur_state == "cancelling" { "cancelled" } else if stop_v != 0 { "interrupted" } else { "failed" }
+            let diag = diag_from_err(err, .None)
+            let ets = hub.util.now_iso()
+            let _ = try sql.exec(
+                "UPDATE import_jobs SET state = ?, phase = ?, error = ?, updated_at = ? WHERE id = ?",
+                [sql.text(target), sql.text(target), sql.text(diag.encode()), sql.text(ets), sql.text(job.id)],
+            )
+        }
+    }
+    true
+}
+
+priv fn execute_import_job(job: JobRowSql, stop_flag: Shared<Atomic<u64>>) needs { sql.Db, SourceAdapter, std.sys.Clock, std.sys.Random } fails { hub.util.HubError } {
+    let spec_j = hub.util.parse_json_str(job.spec)?
+    let .Some(src_v) = hub.util.obj_get(spec_j, "source") else {
+        fail hub.util.err_diag(422, hub.util.Diagnostic { category: "validation", message: "Invalid import spec." })
+    }
+    let source = parse_source_spec(src_v)?
+    let row_limit: i64 = hub.util.obj_i64(spec_j, "row_limit") ?? MAX_ROWS
+    let resolved_sha = hub.util.obj_req_str(spec_j, "resolved_sha")?
+    let source_code = hub.util.obj_req_str(spec_j, "source_code")?
+    let source_hash = hub.util.obj_req_str(spec_j, "source_hash")?
+    let seg_keys = hub.util.obj_str_vec(spec_j, "segment_keys")?
+    let tags = hub.util.obj_str_vec(spec_j, "tags")?
+    let out_fmt = hub.util.obj_get(spec_j, "output_format") ?? hub.inference.default_output_format().to_json_value()
+
+    let raw_rows = SourceAdapter.fetch_rows(source, resolved_sha, row_limit)?
+    let indexed: Vec<(i64, hub.records.ProcessedExample)> = []
+    let loaded: i64 = 0
+    let kept: i64 = 0
+    let dropped: i64 = 0
+    let in_bytes: u64 = 0
+    let out_bytes: u64 = 0
+
+    for idx in 0..raw_rows.len() {
+        let stop_v: u64 = Shared.with(stop_flag) { a => a.load(std.sync.Ordering.Acquire) }
+        if stop_v != 0 {
+            fail hub.util.err_diag(503, hub.util.Diagnostic { category: "interrupted", message: "The application stopped during processing." })
+        }
+        let st_opt: Option<str> = try { sql.scalar_opt<str>("SELECT state FROM import_jobs WHERE id = ?", [sql.text(job.id)])? } catch { _ => .None }
+        if st_opt is .Some(st) && st == "cancelling" {
+            fail hub.util.err_diag(422, hub.util.Diagnostic { category: "cancelled", message: "The import was cancelled." })
+        }
+        let row = raw_rows[idx].clone()
+        in_bytes += hub.util.validate_json_budget(row, "source")?
+        if in_bytes > MAX_AGGREGATE_BYTES {
+            fail hub.util.err_diag(422, hub.util.Diagnostic { category: "resource_limit", message: "Imported input exceeds 128 MiB." })
+        }
+        let out_val = try {
+            hub.pyeval.run_entrypoint(source_code, "process", row)?
+        } catch {
+            err => {
+                let d = diag_from_err(err, .Some(idx.to_i64()))
+                fail hub.util.HubError { status: 422, detail: err.detail, detail_json: .Some(d) }
+            },
+        }
+        loaded += 1
+        if out_val.is_null() {
+            dropped += 1
+        } else {
+            let ex = try {
+                let e = hub.records.validate_example(out_val)?
+                hub.records.require_segments(e, seg_keys)?
+                e
+            } catch {
+                err => {
+                    let d = diag_from_err(err, .Some(idx.to_i64()))
+                    fail hub.util.HubError { status: 422, detail: err.detail, detail_json: .Some(d) }
+                },
+            }
+            out_bytes += hub.util.validate_json_budget(ex.to_json_value(), "validation")?
+            if out_bytes > MAX_AGGREGATE_BYTES {
+                fail hub.util.err_diag(422, hub.util.Diagnostic { category: "resource_limit", message: "Imported output exceeds 128 MiB." })
+            }
+            indexed.push((idx.to_i64(), ex))
+            kept += 1
+        }
+        if loaded % 25 == 0 {
+            let pts = hub.util.now_iso()
+            let _ = try sql.exec(
+                "UPDATE import_jobs SET rows_loaded = ?, rows_kept = ?, rows_dropped = ?, updated_at = ? WHERE id = ?",
+                [sql.int(loaded), sql.int(kept), sql.int(dropped), sql.text(pts), sql.text(job.id)],
+            )
+        }
+    }
+
+    // Final cancel check before publish
+    let st_final: Option<str> = try { sql.scalar_opt<str>("SELECT state FROM import_jobs WHERE id = ?", [sql.text(job.id)])? } catch { _ => .None }
+    if st_final is .Some(st) && st == "cancelling" {
+        let ts = hub.util.now_iso()
+        let _ = try sql.exec("UPDATE import_jobs SET state = 'cancelled', phase = 'cancelled', updated_at = ? WHERE id = ?", [sql.text(ts), sql.text(job.id)])
+        return
+    }
+    let provenance = hub.util.obj_set(spec_j, "import_id", hub.util.j_str(job.id))
+    let _ = hub.catalog.register_dataset_with_indices(
+        job.name,
+        source_hash,
+        source.kind,
+        .Some(source.repo_id),
+        source.config,
+        .Some(source.split),
+        .Some(source.revision),
+        .Some(resolved_sha),
+        .Some(row_limit),
+        loaded,
+        dropped,
+        seg_keys,
+        tags,
+        indexed,
+        .Some(provenance),
+        .Some(out_fmt),
+        .Some(job.candidate_dataset_id.clone()),
+        .Some(job.id.clone()),
+    )?
+}

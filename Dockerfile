@@ -1,25 +1,37 @@
-FROM python:3.12-slim-bookworm
+FROM ubuntu:24.04 AS builder
 
-COPY --from=ghcr.io/astral-sh/uv:0.9.26 /uv /usr/local/bin/uv
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    clang \
+    curl \
+    git \
+    && rm -rf /var/lib/apt/lists/*
 
-ENV UV_COMPILE_BYTECODE=1 \
-    UV_LINK_MODE=copy \
-    PYTHONUNBUFFERED=1 \
-    PYTHONDONTWRITEBYTECODE=1 \
-    LLM_EVAL_CATALOG=/var/lib/llm-eval/catalog
+RUN curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/main/tools/install/install.sh | sh -s -- --version 0.0.20
+ENV PATH="/root/.blood/bin:$PATH"
+
+WORKDIR /build
+
+COPY package.blood package.lock ./
+RUN blood pkg fetch
+
+COPY src ./src
+RUN blood build -o /app/llm-eval-hub
+RUN /app/llm-eval-hub --write-seed /opt/llm-eval/seed
+
+FROM ubuntu:24.04
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+ENV LLM_EVAL_CATALOG=/var/lib/llm-eval/catalog
 
 WORKDIR /app
 
-COPY pyproject.toml uv.lock README.md ./
-RUN uv sync --frozen --no-install-project --no-dev
-
-COPY src ./src
-RUN uv sync --frozen --no-dev --no-editable
-
-COPY docker/seed /opt/llm-eval/seed
-
-ENV PATH="/app/.venv/bin:$PATH"
+COPY --from=builder /app/llm-eval-hub /app/llm-eval-hub
+COPY --from=builder /opt/llm-eval/seed /opt/llm-eval/seed
 
 EXPOSE 8000
 
-CMD ["uvicorn", "llm_evaluation_hub.api.asgi:app", "--factory", "--host", "0.0.0.0", "--port", "8000"]
+CMD ["/app/llm-eval-hub", "--host", "0.0.0.0", "--port", "8000"]

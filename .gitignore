@@ -1,11 +1,5 @@
-.venv/
-__pycache__/
-*.py[cod]
-.pytest_cache/
-.ruff_cache/
-.mypy_cache/
-.ty_cache/
-*.egg-info/
+.blood/
+/llm-eval-hub
 dist/
 build/
 .env

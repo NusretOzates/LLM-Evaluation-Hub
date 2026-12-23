@@ -1,0 +1,327 @@
+namespace hub
+
+priv fn test_cors() -> http.CorsConfig {
+    http.CorsConfig {
+        allow_origins: ["http://127.0.0.1:5173"],
+        allow_methods: "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+        allow_headers: "Content-Type, Accept, Authorization",
+        allow_credentials: false,
+        max_age_secs: .Some(600u64),
+    }
+}
+
+priv fn response_body_str(resp: http.Response) -> str {
+    match resp.body {
+        .Text(s) => s.clone(),
+        .Bytes(bs) => std.bytes.to_str(bs.view_of()) ?? "",
+        .Empty => "",
+    }
+}
+
+priv fn response_json(resp: http.Response) -> std.json.Value fails { hub.util.HubError } {
+    hub.util.parse_json_str(response_body_str(resp))?
+}
+
+test "pyeval executes process, preprocess, score, f-strings, json, and comprehensions" {
+    let proc_src = "import json\ndef process(row):\n    if row.get('skip'):\n        return None\n    items = [x * 2 for x in [1, 2, 3]]\n    label = f\"ans-{row['id']}-{len(items)}\"\n    return {\n        'conversation': [{'role': 'user', 'content': row['q'].strip()}],\n        'expected_output': json.loads(json.dumps({'label': label})),\n        'segments': {'lang': row.get('lang', 'en')},\n    }\n"
+    let row_o = std.json.object()
+    row_o.push("id", hub.util.j_int(7))
+    row_o.push("q", hub.util.j_str("  hello world  "))
+    row_o.push("lang", hub.util.j_str("tr"))
+    let out = hub.pyeval.run_entrypoint(proc_src, "process", row_o.finish())?
+    let conv = hub.util.list_items(hub.util.obj_get(out, "conversation") ?? hub.util.j_list([]))
+    assert conv.len() == 1
+    assert (hub.util.obj_str(conv[0], "content") ?? "") == "hello world"
+    let exp = hub.util.obj_get(out, "expected_output") ?? hub.util.j_null()
+    assert (hub.util.obj_str(exp, "label") ?? "") == "ans-7-3"
+
+    let skip_o = std.json.object()
+    skip_o.push("skip", hub.util.j_bool(true))
+    let skipped = hub.pyeval.run_entrypoint(proc_src, "process", skip_o.finish())?
+    assert skipped.is_null()
+
+    let score_src = "def score(result):\n    return {'accuracy': 1.0 if result['matched'] else 0.0}\n"
+    let r_o = std.json.object()
+    r_o.push("matched", hub.util.j_bool(true))
+    let scores = hub.evaluation.run_score(r_o.finish(), score_src, .None)?
+    assert (hub.util.obj_f64(scores, "accuracy") ?? -1.0) == 1.0
+}
+
+test "jsonschema validates strict schemas and rejects remote refs" {
+    let schema = hub.util.parse_json_str(r#"{"type":"object","properties":{"ok":{"type":"boolean"},"score":{"type":"integer","minimum":0,"maximum":5}},"required":["ok","score"],"additionalProperties":false}"#)?
+    hub.jsonschema.check_schema(schema, true)?
+
+    let good = hub.util.parse_json_str(r#"{"ok":true,"score":4}"#)?
+    assert hub.jsonschema.validate(schema, good).len() == 0
+
+    let bad = hub.util.parse_json_str(r#"{"ok":true,"score":9,"extra":1}"#)?
+    assert hub.jsonschema.validate(schema, bad).len() > 0
+
+    let remote_ref = hub.util.parse_json_str(r#"{"$ref":"https://example.com/schema.json"}"#)?
+    let ref_res = try hub.jsonschema.check_schema(remote_ref, false)
+    assert ref_res.is_err()
+}
+
+test "catalog tags forest, promote_children, and dataset trash lifecycle" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        hub.db.initialize_schema()?
+        let forest = hub.util.parse_json_str(r#"{"Bench":{"children":{"Math":{"children":{"Algebra":{"children":{}}}}}}}"#)?
+        let (_, created) = hub.catalog.create_tags_forest(forest)?
+        assert created
+
+        let ex = hub.records.ProcessedExample {
+            conversation: [hub.util.parse_json_str(r#"{"role":"user","content":"2+2?"}"#)?],
+            tools: [],
+            expected_output: .Some(hub.util.j_str("4")),
+            extras: hub.util.j_empty_obj(),
+            segments: Map.new(),
+        }
+        let ds = hub.catalog.register_dataset(
+            "math-smoke",
+            "test.proc",
+            "synthetic",
+            .None,
+            .None,
+            .None,
+            .None,
+            .None,
+            .None,
+            1,
+            0,
+            [],
+            ["Bench/Math/Algebra"],
+            [ex],
+            .None,
+            .None,
+            .None,
+            .None,
+        )?
+        assert ds.rows_kept == 1
+
+        // Delete middle tag with promote_children=true -> Bench/Math/Algebra becomes Bench/Algebra
+        hub.catalog.delete_tag("Bench/Math", true)?
+        let updated = hub.catalog.get_by_id(ds.id)?
+        assert updated.tags.len() == 1
+        assert updated.tags[0] == "Bench/Algebra"
+
+        // Trash, restore, trash, purge
+        hub.catalog.trash_dataset(ds.id)?
+        assert hub.catalog.list_datasets(.None)?.len() == 0
+        assert hub.catalog.list_trash()?.len() == 1
+        hub.catalog.restore_dataset(ds.id)?
+        assert hub.catalog.list_datasets(.None)?.len() == 1
+        hub.catalog.trash_dataset(ds.id)?
+        hub.catalog.purge_dataset(ds.id)?
+        assert hub.catalog.list_trash()?.len() == 0
+    }
+}
+
+test "imports sample, preview, submit, and worker execution with SyntheticE2eSource" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, hub.imports.SyntheticE2eSource } {
+        hub.db.initialize_schema()?
+        let _ = hub.catalog.ensure_paths([["Imported", "Synth"]])?
+        let cache = std.sync.Shared.new_mutex<hub.imports.SampleCache>(hub.imports.SampleCache.new())
+        defer std.sync.Shared.release_mutex(move cache)
+        let stop = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        let sample_req = hub.util.parse_json_str(r#"{"source":{"kind":"hf_dataset","repo_id":"fixtures/cases","config":null,"split":"train","revision":"main"},"row_limit":5}"#)?
+        let sample = hub.imports.create_sample(cache, sample_req)?
+        let sample_id = hub.util.obj_req_str(sample, "id")?
+
+        let prev_o = std.json.object()
+        prev_o.push("sample_id", hub.util.j_str(sample_id))
+        prev_o.push("source_code", hub.util.j_str("def process(row):\n    return {'conversation': [{'role': 'user', 'content': row['text']}], 'expected_output': row['label'], 'segments': {'language': row['language']}}\n"))
+        let preview = hub.imports.run_preview(cache, prev_o.finish())?
+        assert (hub.util.obj_bool(preview, "valid") ?? false)
+        let preview_id = hub.util.obj_req_str(preview, "id")?
+
+        let sub_o = std.json.object()
+        sub_o.push("preview_id", hub.util.j_str(preview_id))
+        sub_o.push("name", hub.util.j_str("imported-synth"))
+        sub_o.push("tags", hub.util.j_str_list(["Imported/Synth"]))
+        sub_o.push("idempotency_key", hub.util.j_str("idem-1"))
+        sub_o.push("output_format", hub.inference.default_output_format().to_json_value())
+        let job = hub.imports.submit_import(sub_o.finish())?
+        let job_id = hub.util.obj_req_str(job, "id")?
+        assert (hub.util.obj_str(job, "state") ?? "") == "queued"
+
+        let worked = hub.imports.process_one_queued_import(stop)?
+        assert worked
+        let done = hub.imports.get_job_json(job_id)?
+        assert (hub.util.obj_str(done, "state") ?? "") == "succeeded"
+        let created_ds_id = hub.util.obj_req_str(done, "dataset_id")?
+        let page = hub.catalog.examples_page_json(created_ds_id, 0, 10)?
+        assert (hub.util.obj_i64(page, "total") ?? 0) == 3
+    }
+}
+
+test "inference run and exact_match + llm_judge evaluation end-to-end with http.Client.Stub" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, std.sys.Env.Snapshot, sql.sqlite.Memory, http.Client.Stub(.empty()) } {
+        hub.db.initialize_schema()?
+        let _ = hub.catalog.ensure_paths([["Eval", "Math"]])?
+        let adm = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move adm)
+        let stop = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move stop)
+
+        let ex = hub.records.ProcessedExample {
+            conversation: [hub.util.parse_json_str(r#"{"role":"user","content":"What is 2+2?"}"#)?],
+            tools: [],
+            expected_output: .Some(hub.util.j_str("4")),
+            extras: hub.util.j_empty_obj(),
+            segments: Map.new(),
+        }
+        let ds = hub.catalog.register_dataset(
+            "arith-mini",
+            "test.arith",
+            "synthetic",
+            .None,
+            .None,
+            .None,
+            .None,
+            .None,
+            .None,
+            1,
+            0,
+            [],
+            ["Eval/Math"],
+            [ex],
+            .None,
+            .None,
+            .None,
+            .None,
+        )?
+
+        let prof_req = hub.util.parse_json_str(r#"{"id":"p-local","name":"Local Mock","base_url":"http://127.0.0.1:9999/v1","model":"mock-1","api_key_env":null,"reasoning_mode":"effort","effort_levels":["low","medium","high"],"effort_path":"reasoning_effort","thinking_path":"thinking.enabled","max_tokens_field":"max_completion_tokens"}"#)?
+        let prof = hub.inference.save_profile(prof_req)?
+        assert prof.id == "p-local"
+
+        http.ClientStubCtrl.on_post(
+            "/v1/chat/completions",
+            200,
+            r#"{"id":"cmpl-1","choices":[{"finish_reason":"stop","message":{"role":"assistant","content":"4"}}],"usage":{"prompt_tokens":12,"completion_tokens":2,"total_tokens":14}}"#,
+        )
+
+        let run_o = std.json.object()
+        run_o.push("name", hub.util.j_str("mock-run-1"))
+        run_o.push("profile_id", hub.util.j_str("p-local"))
+        run_o.push("dataset_ids", hub.util.j_str_list([ds.id.clone()]))
+        let run = hub.inference.create_run(run_o.finish())?
+        let run_id = hub.util.obj_req_str(run, "id")?
+
+        let ran_inf = hub.inference.process_one_queued_run(adm, stop)?
+        assert ran_inf
+        let run_done = hub.inference.get_run_json(run_id, true)?
+        assert (hub.util.obj_str(run_done, "state") ?? "") == "completed"
+        assert (hub.util.obj_i64(run_done, "completed") ?? 0) == 1
+
+        // Run exact_match evaluation on that inference run
+        let eval_o = std.json.object()
+        eval_o.push("source_inference_run_id", hub.util.j_str(run_id))
+        eval_o.push("dataset_ids", hub.util.j_str_list([ds.id.clone()]))
+        let def_o = std.json.object()
+        def_o.push("name", hub.util.j_str("Exact Match Check"))
+        def_o.push("method_id", hub.util.j_str("exact_match"))
+        def_o.push("method_config", hub.util.j_empty_obj())
+        def_o.push("scoring_source", hub.util.j_str("def score(result):\n    return {'exact': 1.0 if result['matches'] else 0.0}\n"))
+        let m_o = std.json.object()
+        m_o.push("name", hub.util.j_str("exact"))
+        m_o.push("direction", hub.util.j_str("higher"))
+        def_o.push("metrics", hub.util.j_list([m_o.finish()]))
+        eval_o.push("definition", def_o.finish())
+
+        let ev = hub.evaluation.create_evaluation_json(eval_o.finish())?
+        let ev_id = hub.util.obj_req_str(ev, "id")?
+        let ran_ev = hub.evaluation.process_one_queued_evaluation(adm, stop)?
+        assert ran_ev
+
+        let ev_done = hub.evaluation.get_evaluation_json(ev_id)?
+        assert (hub.util.obj_str(ev_done, "state") ?? "") == "completed"
+        let hl = hub.util.obj_get(ev_done, "headline") ?? hub.util.j_empty_obj()
+        let means = hub.util.obj_get(hl, "means") ?? hub.util.j_empty_obj()
+        assert (hub.util.obj_f64(means, "exact") ?? 0.0) == 1.0
+    }
+}
+
+test "http api routing, CORS preflight, tag updates, and compare via http.call" {
+    provide {
+        std.sys.Clock.Live,
+        std.sys.Random.Live,
+        std.sys.Env.Snapshot,
+        sql.sqlite.Memory,
+        http.Client.Stub(.empty()),
+        hub.imports.SyntheticE2eSource,
+    } {
+        hub.db.initialize_schema()?
+        hub.db.seed_e2e_catalog()?
+
+        let cache = std.sync.Shared.new_mutex<hub.imports.SampleCache>(hub.imports.SampleCache.new())
+        defer std.sync.Shared.release_mutex(move cache)
+        let adm = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move adm)
+
+        provide { hub.api.HubApp(cache, adm, test_cors()) } {
+            // Health + CORS
+            let h = http.call(.Get, "/health", "Origin: http://127.0.0.1:5173\r\n")
+            assert h.status == 200u16
+            assert std.text.contains(h.headers, "Access-Control-Allow-Origin: http://127.0.0.1:5173")
+
+            // CORS preflight OPTIONS
+            let opt = http.call(.Options, "/datasets", "Origin: http://127.0.0.1:5173\r\nAccess-Control-Request-Method: POST\r\n")
+            assert opt.status == 204u16
+            assert std.text.contains(opt.headers, "Access-Control-Allow-Origin: http://127.0.0.1:5173")
+
+            // Overview
+            let ov = http.call(.Get, "/overview")
+            assert ov.status == 200u16
+            let ovj = response_json(ov)?
+            let counts = hub.util.obj_get(ovj, "counts") ?? hub.util.j_empty_obj()
+            assert (hub.util.obj_i64(counts, "datasets") ?? 0) == 2
+            assert (hub.util.obj_i64(counts, "evaluations") ?? 0) == 3
+
+            // Datasets + tag add/remove (DELETE with JSON body)
+            let dsr = http.call(.Get, "/datasets")
+            assert dsr.status == 200u16
+            let ds_items = hub.util.list_items(response_json(dsr)?)
+            assert ds_items.len() == 2
+            let ds_id = hub.util.obj_req_str(ds_items[0], "id")?
+
+            let add_t = http.call(.Post, "/tags", "", r#"{"Smoke":{"children":{}}}"#)
+            assert add_t.status == 201u16
+
+            let add_ds_t = http.call(.Post, "/dataset-ids/$ds_id/tags", "", r#"{"paths":["Smoke"]}"#)
+            assert add_ds_t.status == 200u16
+            let rm_ds_t = http.call(.Delete, "/dataset-ids/$ds_id/tags", "", r#"{"paths":["Smoke"]}"#)
+            assert rm_ds_t.status == 200u16
+
+            // Evaluations compare & compare/rows
+            let evr = http.call(.Get, "/evaluations")
+            assert evr.status == 200u16
+            let ev_items = hub.util.list_items(response_json(evr)?)
+            assert ev_items.len() == 3
+            let e0 = hub.util.obj_req_str(ev_items[0], "id")?
+            let e1 = hub.util.obj_req_str(ev_items[1], "id")?
+
+            let cmp_body = std.json.object()
+            cmp_body.push("evaluation_ids", hub.util.j_str_list([e0.clone(), e1.clone()]))
+            cmp_body.push("group_by", hub.util.j_str("dataset"))
+            let cmp = http.call(.Post, "/evaluations/compare", "", cmp_body.finish().encode())
+            assert cmp.status == 200u16
+            let cmpj = response_json(cmp)?
+            let groups = hub.util.list_items(hub.util.obj_get(cmpj, "groups") ?? hub.util.j_list([]))
+            assert groups.len() == 2
+
+            let rows_resp = http.call(.Get, "/evaluations/compare/rows?evaluation_ids=$e0&evaluation_ids=$e1&dataset_id=$ds_id&offset=0&limit=10")
+            assert rows_resp.status == 200u16
+            let rowsj = response_json(rows_resp)?
+            assert (hub.util.obj_i64(rowsj, "total") ?? 0) == 6
+
+            // 404 returns JSON detail
+            let miss = http.call(.Get, "/does-not-exist")
+            assert miss.status == 404u16
+            let missj = response_json(miss)?
+            assert hub.util.obj_has(missj, "detail")
+        }
+    }
+}

@@ -1,0 +1,651 @@
+namespace hub
+
+priv struct CliConfig {
+    host: str
+    port: u16
+    catalog_dir: str
+    seed_dir: Option<str>
+    e2e_seed: bool
+    write_seed_dir: Option<str>
+    health_url: Option<str>
+}
+
+priv enum DbOp {
+    Run { tx: sql.TxScope, kind: sql.BatchKind, sql_text: str, params: Vec<sql.Val>, stmt_id: u64 }
+    RunBatch { tx: sql.TxScope, ops: Vec<sql.BatchOp> }
+    ExecScript { sql_text: str }
+    Begin { mode: sql.TxMode }
+    Commit { tx_id: u64 }
+    Rollback { tx_id: u64 }
+}
+
+priv enum DbReply {
+    One(Result<sql.BatchOut, sql.Error>)
+    Batch(Result<Vec<sql.BatchOut>, sql.Error>)
+    Unit(Result<(), sql.Error>)
+    TxId(Result<u64, sql.Error>)
+}
+
+priv linear struct DbReq {
+    op: DbOp
+    reply: std.sync.Sink<DbReply>
+}
+
+priv fn db_rpc(sink: std.sync.Sink<DbReq>, move op: DbOp) -> DbReply fails { sql.Error } {
+    let rch = std.sync.Channel.new<DbReply>(1u64)
+    defer std.sync.Channel.release<DbReply>(move rch)
+    let rsink = rch.sink()
+    let req = DbReq { op, reply: rsink }
+    match sink.send(move req) {
+        .Ok(_) => (),
+        .Err(.Closed { item }) => {
+            let DbReq { reply, .. } = move item
+            std.sync.Sink.release<DbReply>(move reply)
+            fail sql.Error.Connection
+        },
+        .Err(.Full { item }) => {
+            let DbReq { reply, .. } = move item
+            std.sync.Sink.release<DbReply>(move reply)
+            fail sql.Error.Busy
+        },
+    }
+    try {
+        rch.recv()?
+    } catch {
+        std.sync.ChannelClosed {} => fail sql.Error.Connection,
+    }
+}
+
+priv layer DbClient(sink: std.sync.Sink<DbReq>): sql.Db {
+    fn dialect() -> sql.Dialect { .Sqlite }
+
+    fn run(tx: sql.TxScope, kind: sql.BatchKind, s: str, params: [sql.Val], stmt_id: u64) -> sql.BatchOut fails { sql.Error } {
+        let pvec: Vec<sql.Val> = []
+        for p in params { pvec.push(p.clone()) }
+        let reply = db_rpc(sink, DbOp.Run { tx, kind, sql_text: s.clone(), params: pvec, stmt_id })?
+        match reply {
+            .One(.Ok(out)) => out,
+            .One(.Err(e)) => fail e,
+            _ => fail sql.Error.Internal,
+        }
+    }
+
+    fn run_batch(tx: sql.TxScope, ops: [sql.BatchOp]) -> Vec<sql.BatchOut> fails { sql.Error } {
+        let ovec: Vec<sql.BatchOp> = []
+        for op in ops { ovec.push(op.clone()) }
+        let reply = db_rpc(sink, DbOp.RunBatch { tx, ops: ovec })?
+        match reply {
+            .Batch(.Ok(out)) => out,
+            .Batch(.Err(e)) => fail e,
+            _ => fail sql.Error.Internal,
+        }
+    }
+
+    fn exec_script(s: str) fails { sql.Error } {
+        let reply = db_rpc(sink, DbOp.ExecScript { sql_text: s.clone() })?
+        match reply {
+            .Unit(.Ok(_)) => (),
+            .Unit(.Err(e)) => fail e,
+            _ => fail sql.Error.Internal,
+        }
+    }
+
+    fn begin(mode: sql.TxMode) -> u64 fails { sql.Error } {
+        let reply = db_rpc(sink, DbOp.Begin { mode })?
+        match reply {
+            .TxId(.Ok(id)) => id,
+            .TxId(.Err(e)) => fail e,
+            _ => fail sql.Error.Internal,
+        }
+    }
+
+    fn commit(tx_id: u64) fails { sql.Error } {
+        let reply = db_rpc(sink, DbOp.Commit { tx_id })?
+        match reply {
+            .Unit(.Ok(_)) => (),
+            .Unit(.Err(e)) => fail e,
+            _ => fail sql.Error.Internal,
+        }
+    }
+
+    fn rollback(tx_id: u64) fails { sql.Error } {
+        let reply = db_rpc(sink, DbOp.Rollback { tx_id })?
+        match reply {
+            .Unit(.Ok(_)) => (),
+            .Unit(.Err(e)) => fail e,
+            _ => fail sql.Error.Internal,
+        }
+    }
+}
+
+priv fn run_db_actor(
+    db_path: str,
+    ch: std.sync.Channel<DbReq>,
+) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio } {
+    let opened = try {
+        provide { sql.sqlite.Open(db_path, busy_ms: 10_000u64) } {
+            while true {
+                let next = try ch.recv()
+                let .Ok(req) = next else { break }
+                let DbReq { op, reply: rsink } = move req
+                let ans: DbReply = match op {
+                    .Run { tx, kind, sql_text, params, stmt_id } =>
+                        DbReply.One(try sql.Db.run(tx, kind, sql_text, params.view_of(), stmt_id)),
+                    .RunBatch { tx, ops } =>
+                        DbReply.Batch(try sql.Db.run_batch(tx, ops.view_of())),
+                    .ExecScript { sql_text } =>
+                        DbReply.Unit(try sql.Db.exec_script(sql_text)),
+                    .Begin { mode } =>
+                        DbReply.TxId(try sql.Db.begin(mode)),
+                    .Commit { tx_id } =>
+                        DbReply.Unit(try sql.Db.commit(tx_id)),
+                    .Rollback { tx_id } =>
+                        DbReply.Unit(try sql.Db.rollback(tx_id)),
+                }
+                let _ = rsink.send(move ans)
+                std.sync.Sink.release<DbReply>(move rsink)
+            }
+        }
+    }
+    match opened {
+        .Ok(_) => (),
+        .Err(e) => {
+            std.sys.Stdio.eprintln("db actor open error: ${std.text.show(e)}")
+            std.sync.Channel.close<DbReq>(ch)
+        },
+    }
+}
+
+priv fn collect_args() -> Vec<str> needs { std.sys.Env } {
+    let out: Vec<str> = []
+    let i: u64 = 0
+    while true {
+        match std.sys.Env.arg(i) {
+            .Some(a) => {
+                out.push(a)
+                i += 1
+            },
+            .None => break,
+        }
+    }
+    out
+}
+
+priv fn parse_port_str(s: str) -> u16 fails { hub.util.HubError } {
+    let n: i64 = try {
+        std.text.parse_i64(std.text.trim(s))?
+    } catch {
+        _ => fail hub.util.err_unprocessable("invalid port: $s"),
+    }
+    if n < 1 || n > 65535 {
+        fail hub.util.err_unprocessable("port out of range: $s")
+    }
+    n.to_u16()
+}
+
+priv fn parse_ipv4_host(host: str) -> u32 fails { hub.util.HubError } {
+    let h = std.text.trim(host)
+    if h == "0.0.0.0" || h == "*" {
+        return http.ANY_ADDR
+    }
+    if h == "127.0.0.1" || h == "localhost" {
+        return http.LOOPBACK
+    }
+    let parts = std.text.split(h, ".")
+    if parts.len() != 4 {
+        fail hub.util.err_unprocessable("unsupported bind host (expected IPv4 or localhost): $h")
+    }
+    let acc: u32 = 0u32
+    for p in parts {
+        let octet: i64 = try {
+            std.text.parse_i64(p)?
+        } catch {
+            _ => fail hub.util.err_unprocessable("invalid IPv4 host: $h"),
+        }
+        if octet < 0 || octet > 255 {
+            fail hub.util.err_unprocessable("invalid IPv4 octet in host: $h")
+        }
+        acc = (acc * 256u32) + octet.to_u32()
+    }
+    acc
+}
+
+priv fn parse_cli_config() -> CliConfig needs { std.sys.Env } fails { hub.util.HubError } {
+    let host: str = match std.sys.Env.var("LLM_EVAL_HOST") {
+        .Some(v) => if std.text.trim(v).len() > 0 { std.text.trim(v) } else { "127.0.0.1" },
+        .None => "127.0.0.1",
+    }
+    let port: u16 = match std.sys.Env.var("LLM_EVAL_PORT") {
+        .Some(v) => if std.text.trim(v).len() > 0 { parse_port_str(v)? } else { 8000u16 },
+        .None => match std.sys.Env.var("WORKBENCH_TEST_API_PORT") {
+            .Some(v) => if std.text.trim(v).len() > 0 { parse_port_str(v)? } else { 8000u16 },
+            .None => 8000u16,
+        },
+    }
+    let catalog_dir: str = match std.sys.Env.var("LLM_EVAL_CATALOG") {
+        .Some(v) => if std.text.trim(v).len() > 0 { std.text.trim(v) } else { "data/catalog" },
+        .None => "data/catalog",
+    }
+    let seed_dir: Option<str> = match std.sys.Env.var("LLM_EVAL_SEED") {
+        .Some(v) => if std.text.trim(v).len() > 0 { .Some(std.text.trim(v)) } else { .None },
+        .None => .None,
+    }
+    let e2e_seed: bool = false
+    let write_seed_dir: Option<str> = .None
+    let health_url: Option<str> = .None
+
+    let args = collect_args()
+    let i: u64 = 0
+    while i < args.len() {
+        let a = args[i].clone()
+        if a == "--host" && i + 1 < args.len() {
+            host = args[i + 1].clone()
+            i += 2
+        } else if a == "--port" && i + 1 < args.len() {
+            port = parse_port_str(args[i + 1].clone())?
+            i += 2
+        } else if a == "--catalog" && i + 1 < args.len() {
+            catalog_dir = args[i + 1].clone()
+            i += 2
+        } else if a == "--seed" && i + 1 < args.len() {
+            seed_dir = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--e2e-seed" {
+            e2e_seed = true
+            i += 1
+        } else if a == "--write-seed" && i + 1 < args.len() {
+            write_seed_dir = .Some(args[i + 1].clone())
+            i += 2
+        } else if a == "--health" && i + 1 < args.len() {
+            health_url = .Some(args[i + 1].clone())
+            i += 2
+        } else {
+            fail hub.util.err_unprocessable("unknown or incomplete flag: $a")
+        }
+    }
+
+    CliConfig { host, port, catalog_dir, seed_dir, e2e_seed, write_seed_dir, health_url }
+}
+
+priv fn parse_cors_config() -> http.CorsConfig needs { std.sys.Env } fails { hub.util.HubError } {
+    let origins: Vec<str> = []
+    if std.sys.Env.var("LLM_EVAL_ORIGINS") is .Some(raw) {
+        for part in std.text.split(raw, ",") {
+            let trimmed = std.text.trim(part)
+            if trimmed.len() == 0 { continue }
+            if trimmed != "*" && !hub.util.validate_origin(trimmed) {
+                fail hub.util.err_unprocessable("invalid CORS origin in LLM_EVAL_ORIGINS: $trimmed")
+            }
+            origins.push(trimmed)
+        }
+    }
+    http.CorsConfig {
+        allow_origins: origins,
+        allow_methods: "GET, POST, PUT, PATCH, DELETE, OPTIONS",
+        allow_headers: "Content-Type, Accept, Authorization",
+        allow_credentials: false,
+        max_age_secs: .Some(600u64),
+    }
+}
+
+priv fn mkdir_p(dir: str) needs { std.sys.Fs } fails { hub.util.HubError } {
+    let trimmed = std.text.trim(dir)
+    if trimmed.len() == 0 || trimmed == "." || trimmed == "/" { return () }
+    let is_abs = std.text.starts_with(trimmed, "/")
+    let parts = std.text.split(trimmed, "/")
+    let cur: str = if is_abs { "/" } else { "" }
+    for part in parts {
+        if part.len() == 0 { continue }
+        cur = if cur.len() == 0 {
+            part.clone()
+        } else if cur == "/" {
+            "/$part"
+        } else {
+            "$cur/$part"
+        }
+        let exists = std.sys.Fs.exists(cur) ?? false
+        if !exists {
+            try {
+                std.sys.Fs.create_dir(cur)?
+            } catch {
+                e => {
+                    let exists_now = std.sys.Fs.exists(cur) ?? false
+                    if !exists_now {
+                        fail hub.util.err_internal("failed to create directory $cur: ${std.text.show(e)}")
+                    }
+                },
+            }
+        }
+    }
+}
+
+priv fn remove_sqlite_files(db_path: str) needs { std.sys.Fs } {
+    for suffix in ["", "-wal", "-shm"] {
+        let p = "$db_path$suffix"
+        if std.sys.Fs.exists(p) ?? false {
+            let _ = try std.sys.Fs.remove(p)
+        }
+    }
+}
+
+priv fn join_path(dir: str, name: str) -> str {
+    if std.text.ends_with(dir, "/") { "$dir$name" } else { "$dir/$name" }
+}
+
+priv fn run_health_check(url: str) -> u8 needs { http.Client, std.sys.Stdio } {
+    let req = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { total_ms: 5_000u64 })
+    let res = try http.Client.execute(req)
+    match res {
+        .Ok(resp) => if resp.status == 200u16 { 0u8 } else { 1u8 },
+        .Err(e) => {
+            std.sys.Stdio.eprintln("health check failed: ${std.text.show(e)}")
+            1u8
+        },
+    }
+}
+
+priv fn seed_starter_db() needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random } fails { hub.util.HubError } {
+    hub.db.initialize_schema()?
+    hub.db.seed_starter_catalog()?
+    try {
+        let _ = sql.sqlite.Sqlite.wal_checkpoint_mode(.Truncate)?
+    } catch {
+        e => fail hub.util.err_sql(e),
+    }
+}
+
+priv fn init_or_recover_db(e2e_seed: bool) needs { sql.Db, sql.sqlite.Sqlite, std.sys.Clock, std.sys.Random } fails { hub.util.HubError } {
+    hub.db.initialize_schema()?
+    if e2e_seed {
+        hub.db.seed_e2e_catalog()?
+    } else {
+        hub.imports.recover_interrupted_jobs()?
+        hub.inference.recover_interrupted_runs()?
+        hub.evaluation.recover_interrupted_evaluations()?
+    }
+}
+
+priv fn run_write_seed(seed_dir: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Random, std.sys.Stdio } {
+    let mk = try mkdir_p(seed_dir)
+    if mk is .Err(e) {
+        std.sys.Stdio.eprintln("write-seed failed: ${e.detail}")
+        return 1u8
+    }
+    let db_path = join_path(seed_dir, "catalog.sqlite")
+    remove_sqlite_files(db_path)
+    let open_res = try {
+        provide { sql.sqlite.Open(db_path, busy_ms: 10_000u64) } {
+            try seed_starter_db()
+        }
+    }
+    match open_res {
+        .Err(e) => {
+            std.sys.Stdio.eprintln("write-seed db error: ${std.text.show(e)}")
+            1u8
+        },
+        .Ok(.Err(e)) => {
+            std.sys.Stdio.eprintln("write-seed failed: ${e.detail}")
+            1u8
+        },
+        .Ok(.Ok(_)) => {
+            for suffix in ["-wal", "-shm"] {
+                let p = "$db_path$suffix"
+                if std.sys.Fs.exists(p) ?? false {
+                    let _ = try std.sys.Fs.remove(p)
+                }
+            }
+            std.sys.Stdio.eprintln("wrote starter catalog seed to $db_path")
+            0u8
+        },
+    }
+}
+
+priv fn is_stopped(flag: std.sync.Shared<std.sync.Atomic<u64>>) -> bool {
+    std.sync.Shared.with(flag) { a => a.load(.Acquire) != 0u64 }
+}
+
+priv fn import_worker_loop(
+    e2e_seed: bool,
+    stop_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { sql.Db, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Env, http.Client } {
+    while !is_stopped(stop_flag) {
+        let did_work: bool = if e2e_seed {
+            provide { hub.imports.SyntheticE2eSource } {
+                try {
+                    hub.imports.process_one_queued_import(stop_flag)?
+                } catch {
+                    e => {
+                        std.sys.Stdio.eprintln("import worker error: ${e.detail}")
+                        false
+                    },
+                }
+            }
+        } else {
+            provide { hub.imports.HuggingFaceSource } {
+                try {
+                    hub.imports.process_one_queued_import(stop_flag)?
+                } catch {
+                    e => {
+                        std.sys.Stdio.eprintln("import worker error: ${e.detail}")
+                        false
+                    },
+                }
+            }
+        }
+        if !did_work {
+            std.sys.Clock.sleep(std.time.millis(150))
+        }
+    }
+}
+
+priv fn inference_worker_loop(
+    admission: std.sync.Shared<std.sync.Atomic<u64>>,
+    stop_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { sql.Db, std.sys.Clock, std.sys.Stdio, std.sys.Env, http.Client } {
+    while !is_stopped(stop_flag) {
+        let did_work: bool = try {
+            hub.inference.process_one_queued_run(admission, stop_flag)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("inference worker error: ${e.detail}")
+                false
+            },
+        }
+        if !did_work {
+            std.sys.Clock.sleep(std.time.millis(150))
+        }
+    }
+}
+
+priv fn evaluation_worker_loop(
+    admission: std.sync.Shared<std.sync.Atomic<u64>>,
+    stop_flag: std.sync.Shared<std.sync.Atomic<u64>>,
+) needs { sql.Db, std.sys.Clock, std.sys.Stdio, std.sys.Env, http.Client } {
+    while !is_stopped(stop_flag) {
+        let did_work: bool = try {
+            hub.evaluation.process_one_queued_evaluation(admission, stop_flag)?
+        } catch {
+            e => {
+                std.sys.Stdio.eprintln("evaluation worker error: ${e.detail}")
+                false
+            },
+        }
+        if !did_work {
+            std.sys.Clock.sleep(std.time.millis(150))
+        }
+    }
+}
+
+priv fn prepare_catalog(cfg: CliConfig) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { hub.util.HubError } {
+    mkdir_p(cfg.catalog_dir)?
+    let db_path = join_path(cfg.catalog_dir, "catalog.sqlite")
+    if cfg.e2e_seed {
+        remove_sqlite_files(db_path)
+    } else if cfg.seed_dir is .Some(sd) {
+        let _ = hub.db.ensure_starter_catalog(cfg.catalog_dir, sd)?
+    }
+    let open_res = try {
+        provide { sql.sqlite.Open(db_path, busy_ms: 10_000u64) } {
+            try init_or_recover_db(cfg.e2e_seed)
+        }
+    }
+    match open_res {
+        .Err(e) => fail hub.util.err_sql(e),
+        .Ok(.Err(e)) => fail e,
+        .Ok(.Ok(_)) => db_path,
+    }
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.tasks.PoolTasks,
+        http.DnsLookup,
+        http.ClientFetch(http.ClientFetchConfig { allow_http: true, allow_private_ips: true }),
+    } {
+        let cfg = match (try parse_cli_config()) {
+            .Ok(c) => c,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("cli error: ${e.detail}")
+                return 2u8
+            },
+        }
+        if cfg.health_url is .Some(url) {
+            return run_health_check(url)
+        }
+        if cfg.write_seed_dir is .Some(sd) {
+            return run_write_seed(sd)
+        }
+        let cors = match (try parse_cors_config()) {
+            .Ok(c) => c,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("cors config error: ${e.detail}")
+                return 2u8
+            },
+        }
+        let bind_addr: u32 = match (try parse_ipv4_host(cfg.host)) {
+            .Ok(a) => a,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("configuration error: ${e.detail}")
+                return 1u8
+            },
+        }
+        let db_path: str = match (try prepare_catalog(cfg)) {
+            .Ok(p) => p,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("startup error: ${e.detail}")
+                return 1u8
+            },
+        }
+
+        let listener: std.os.Fd = match (try http.listen_on(bind_addr, cfg.port)) {
+            .Ok(fd) => fd,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("failed to listen on ${cfg.host}:${cfg.port}: ${std.text.show(e)}")
+                return 1u8
+            },
+        }
+        defer { std.sys.Net.close(move listener) ?? () }
+
+        let signals: std.sys.SignalWatcher = match (try std.sys.Signals.open([.Int, .Term])) {
+            .Ok(s) => s,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("failed to open signal watcher: ${std.text.show(e)}")
+                return 1u8
+            },
+        }
+        defer { signals.close() ?? () }
+
+        let cache = std.sync.Shared.new_mutex<hub.imports.SampleCache>(hub.imports.SampleCache.new())
+        defer std.sync.Shared.release_mutex(move cache)
+        let admission = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move admission)
+        let stop_flag = std.sync.Shared.new_atomic<u64>(0u64)
+        defer std.sync.Shared.release_atomic(move stop_flag)
+
+        let db_ch = std.sync.Channel.new<DbReq>(64u64)
+        defer std.sync.Channel.close_drain<DbReq>(move db_ch) { move req =>
+            let DbReq { reply, .. } = move req
+            std.sync.Sink.release<DbReply>(move reply)
+        }
+        let db_sink = db_ch.sink()
+        defer std.sync.Sink.release<DbReq>(move db_sink)
+
+        std.sys.Stdio.eprintln("LLM Evaluation Hub (Blood) listening on http://${cfg.host}:${cfg.port} (catalog: $db_path)")
+
+        let exit_code: u8 = 0u8
+        scope {
+            let t_db = fork {
+                run_db_actor(db_path.clone(), db_ch)
+            }
+
+            let t_imp = fork {
+                let stop_imp = stop_flag.share()
+                defer std.sync.Shared.release_atomic(move stop_imp)
+                let sink_imp = db_sink.share()
+                defer std.sync.Sink.release<DbReq>(move sink_imp)
+                provide { DbClient(sink_imp), std.sys.Env.Snapshot } {
+                    import_worker_loop(cfg.e2e_seed, stop_imp)
+                }
+            }
+
+            let t_inf = fork {
+                let stop_inf = stop_flag.share()
+                defer std.sync.Shared.release_atomic(move stop_inf)
+                let adm_inf = admission.share()
+                defer std.sync.Shared.release_atomic(move adm_inf)
+                let sink_inf = db_sink.share()
+                defer std.sync.Sink.release<DbReq>(move sink_inf)
+                provide { DbClient(sink_inf), std.sys.Env.Snapshot } {
+                    inference_worker_loop(adm_inf, stop_inf)
+                }
+            }
+
+            let t_eval = fork {
+                let stop_eval = stop_flag.share()
+                defer std.sync.Shared.release_atomic(move stop_eval)
+                let adm_eval = admission.share()
+                defer std.sync.Shared.release_atomic(move adm_eval)
+                let sink_eval = db_sink.share()
+                defer std.sync.Sink.release<DbReq>(move sink_eval)
+                provide { DbClient(sink_eval), std.sys.Env.Snapshot } {
+                    evaluation_worker_loop(adm_eval, stop_eval)
+                }
+            }
+
+            provide { DbClient(db_sink), std.sys.Env.Snapshot } {
+                let serve_res = try {
+                    if cfg.e2e_seed {
+                        provide { hub.imports.SyntheticE2eSource, hub.api.HubApp(cache, admission, cors) } {
+                            http.serve_on_signals(listener, signals, http.ServeOptions { drain_ms: 5000u64 }, { _ => .Continue })?
+                        }
+                    } else {
+                        provide { hub.imports.HuggingFaceSource, hub.api.HubApp(cache, admission, cors) } {
+                            http.serve_on_signals(listener, signals, http.ServeOptions { drain_ms: 5000u64 }, { _ => .Continue })?
+                        }
+                    }
+                } catch {
+                    std.sys.IoError { kind, path, .. } => {
+                        std.sys.Stdio.eprintln("server io error (${std.text.show(kind)}): $path")
+                        exit_code = 1u8
+                    },
+                    e => {
+                        std.sys.Stdio.eprintln("server route error: ${std.text.show(e)}")
+                        exit_code = 1u8
+                    },
+                }
+                let _ = serve_res
+            }
+
+            std.sync.Shared.with(stop_flag) { a => a.store(1u64, .Release) }
+            std.tasks.Task.join_ok(move t_imp)
+            std.tasks.Task.join_ok(move t_inf)
+            std.tasks.Task.join_ok(move t_eval)
+            std.sync.Channel.close<DbReq>(db_ch)
+            std.tasks.Task.join_ok(move t_db)
+        }
+
+        exit_code
+    }
+}

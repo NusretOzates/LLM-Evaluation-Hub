@@ -1,69 +1,58 @@
 # LLM Evaluation Hub
 
-A local catalog for LLM evaluation datasets. It snapshots a tabular source into conversation rows, stores segment values as columns, and groups datasets with a tag tree. A small HTTP API and a workbench browse that catalog. Register datasets from Python or import them through the workbench.
-
-Documentation: [docs/index.md](docs/index.md).
+A local catalog and evaluation workbench for LLM datasets, inference runs, and evaluation comparisons. The backend is written in [Blood](https://github.com/anomalyco/blood) as a single native binary backed by SQLite (via `sql.sqlite` / `bsqlite`), and serves the React workbench in `web/`.
 
 ## Setup
 
-Linux or WSL on a local filesystem, with Python 3.12 or newer. From the repository root:
+Install Clang and the Blood toolchain (`v0.0.20`):
 
 ```bash
-uv sync
+curl -fsSL https://raw.githubusercontent.com/anomalyco/blood/main/tools/install/install.sh | sh -s -- --version 0.0.20
+export PATH="$HOME/.blood/bin:$PATH"
 ```
 
-The workbench also needs Node 22.22 or newer and `cd web && npm ci`. Contributor checks are in [Develop and test](docs/how-to/develop-and-test.md).
+Fetch dependencies, check, test, and build the native backend binary from the repository root:
 
-## Register a dataset
-
-```python
-from pathlib import Path
-
-from llm_evaluation_hub.core.datasets import DatasetRepository, HfDatasetSource, ProcessedExample
-
-repo = DatasetRepository(Path("data/catalog"))
-repo.create_tag("Trendyol Cases")
-repo.create_tag("classification", parent="Trendyol Cases")
-
-
-def to_conversation(row: dict) -> ProcessedExample | None:
-    text = row["text"]
-    if not isinstance(text, str) or text == "":
-        return None
-    return ProcessedExample(
-        conversation=[{"role": "user", "content": text}],
-        expected_output=row["label"],
-        segments={"language": str(row["language"])},
-    )
-
-
-repo.register(
-    "trendyol-cases",
-    HfDatasetSource("org/cases", "train", revision="main"),
-    to_conversation,
-    processor_id="cases.to_conversation",
-    tags=["Trendyol Cases/classification"],
-    segments=["language"],
-)
+```bash
+blood pkg fetch
+blood check
+blood test
+blood build -o ./llm-eval-hub
 ```
 
-`HF_TOKEN` is used when the source is constructed without a token. The token is not written into the catalog. The full steps, checks, and failures are in [docs/how-to/register-a-dataset.md](docs/how-to/register-a-dataset.md).
+The workbench in `web/` needs Node 22.22 or newer:
 
-## Import from the workbench
-
-Open `/datasets`, choose **Add dataset**, then follow the five-step form to sample a Hugging Face source, write and preview a processor, and submit a durable import job. See [Import a dataset in the workbench](docs/how-to/import-a-dataset.md).
+```bash
+cd web && npm ci
+```
 
 ## Run the API and workbench
 
+Start the Blood API server:
+
 ```bash
-LLM_EVAL_CATALOG=data/catalog uv run uvicorn llm_evaluation_hub.api.asgi:app --factory
+LLM_EVAL_CATALOG=data/catalog ./llm-eval-hub --host 127.0.0.1 --port 8000
 ```
+
+Useful CLI flags and environment variables:
+
+- `--host` / `LLM_EVAL_HOST`: bind IPv4 address (default `127.0.0.1`)
+- `--port` / `LLM_EVAL_PORT`: listen port (default `8000`)
+- `--catalog` / `LLM_EVAL_CATALOG`: catalog directory storing `catalog.sqlite` (default `data/catalog`)
+- `--seed` / `LLM_EVAL_SEED`: directory containing a starter `catalog.sqlite` to copy into an empty catalog
+- `--write-seed DIR`: generate a fresh starter `catalog.sqlite` in `DIR`
+- `--e2e-seed`: start with a deterministic browser-test fixture catalog and synthetic import source
+- `--health URL`: probe a running server's `/health` endpoint and exit `0` on HTTP 200
+- `LLM_EVAL_ORIGINS`: comma-separated CORS allowlist
+- `HF_TOKEN`: optional Hugging Face token for private dataset imports
+
+Start the React workbench:
 
 ```bash
 cd web && npm run dev -- --host 127.0.0.1 --port 5173
 ```
 
-Open `http://127.0.0.1:5173/datasets`. When `LLM_EVAL_CATALOG` is unset, the API uses `data/catalog`. Details are in [docs/how-to/run-locally.md](docs/how-to/run-locally.md).
+Open `http://127.0.0.1:5173/datasets`.
 
 ## Run with Docker
 
@@ -71,6 +60,4 @@ Open `http://127.0.0.1:5173/datasets`. When `LLM_EVAL_CATALOG` is unset, the API
 docker compose up --build
 ```
 
-Open `http://127.0.0.1:8080/datasets`. The catalog volume starts empty and survives restarts. Set `LLM_EVAL_SEED=/opt/llm-eval/seed` to copy the demo catalog into an empty volume. The steps are in [docs/how-to/run-with-docker.md](docs/how-to/run-with-docker.md).
-
-Before resetting a catalog volume, follow [Back up and recover](docs/how-to/backup-and-recover.md).
+Open `http://127.0.0.1:8080/datasets`. Set `LLM_EVAL_SEED=/opt/llm-eval/seed` to initialize an empty catalog volume with the starter datasets.

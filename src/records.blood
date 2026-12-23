@@ -1,0 +1,400 @@
+namespace hub.records
+
+pub struct ProcessedExample {
+    pub conversation: Vec<std.json.Value>
+    pub expected_output: Option<std.json.Value>
+    pub tools: Vec<std.json.Value>
+    pub extras: std.json.Value
+    pub segments: Map<str, str>
+}
+
+pub fn ProcessedExample.to_json_value(ex: ProcessedExample) -> std.json.Value {
+    let o = std.json.object()
+    o.push("conversation", hub.util.j_list(ex.conversation))
+    o.push("expected_output", hub.util.j_opt_val(ex.expected_output))
+    o.push("tools", hub.util.j_list(ex.tools))
+    o.push("extras", ex.extras)
+    let seg = std.json.object()
+    let keys: Vec<str> = []
+    ex.segments.for_each { k, _ => keys.push(k.clone()) }
+    keys.sort()
+    for k in keys {
+        if ex.segments.get_view(k) is .Some(v) {
+            seg.push(k, hub.util.j_str(v.to_owned()))
+        }
+    }
+    o.push("segments", seg.finish())
+    o.finish()
+}
+
+pub fn validate_example(raw: std.json.Value) -> ProcessedExample fails { hub.util.HubError } {
+    if !raw.is_object() {
+        fail hub.util.err_diag(422, hub.util.Diagnostic {
+            category: "validation",
+            message: "Processor must return a dictionary or None.",
+        })
+    }
+    let allowed: [str; 5] = ["conversation", "expected_output", "tools", "extras", "segments"]
+    hub.util.obj_forbid_unknown(raw, allowed)?
+
+    // conversation (required, non-empty list of valid messages)
+    let .Some(conv_val) = hub.util.obj_get(raw, "conversation") else {
+        fail field_err("conversation", "conversation is required")
+    }
+    if !conv_val.is_array() {
+        fail field_err("conversation", "conversation must be a non-empty list")
+    }
+    let raw_msgs = hub.util.list_items(conv_val)
+    if raw_msgs.len() == 0 {
+        fail field_err("conversation", "conversation must not be empty")
+    }
+    let conv: Vec<std.json.Value> = []
+    for i in 0..raw_msgs.len() {
+        conv.push(validate_message(raw_msgs[i], i)?)
+    }
+
+    // expected_output (optional, finite JSON)
+    let expected_output: Option<std.json.Value> = match hub.util.obj_get(raw, "expected_output") {
+        .None => .None,
+        .Some(v) => {
+            if v.is_null() {
+                .None
+            } else {
+                hub.util.validate_json_depth(v, 0)?
+                .Some(v)
+            }
+        },
+    }
+
+    // tools (optional list of canonical ToolDefinition with unique names)
+    let tools: Vec<std.json.Value> = []
+    if hub.util.obj_get(raw, "tools") is .Some(tv) && !tv.is_null() {
+        if !tv.is_array() {
+            fail field_err("tools", "tools must be a list")
+        }
+        let seen_names: Set<str> = Set.new()
+        let raw_tools = hub.util.list_items(tv)
+        for i in 0..raw_tools.len() {
+            let (canon, fname) = validate_tool_definition(raw_tools[i], i)?
+            if !seen_names.insert(move fname) {
+                fail field_err("tools", "tool definition names must be unique")
+            }
+            tools.push(canon)
+        }
+    }
+
+    // extras (optional JSON object)
+    let extras: std.json.Value = match hub.util.obj_get(raw, "extras") {
+        .None => hub.util.j_empty_obj(),
+        .Some(ev) => {
+            if ev.is_null() {
+                hub.util.j_empty_obj()
+            } else if !ev.is_object() {
+                fail field_err("extras", "extras must be a JSON object")
+            } else {
+                hub.util.validate_json_depth(ev, 0)?
+                ev
+            }
+        },
+    }
+
+    // segments (optional dict[str, str] with valid segment keys)
+    let segments: Map<str, str> = Map.new()
+    if hub.util.obj_get(raw, "segments") is .Some(sv) && !sv.is_null() {
+        if !sv.is_object() {
+            fail field_err("segments", "segments must be an object of string values")
+        }
+        for pair in hub.util.obj_entries(sv) {
+            hub.util.validate_segment_key(pair.0)?
+            let .Some(val_s) = pair.1.as_str() else {
+                fail field_err("segments.${pair.0}", "segment values must be strings")
+            }
+            segments.insert(pair.0.clone(), val_s)
+        }
+    }
+
+    ProcessedExample {
+        conversation: conv,
+        expected_output,
+        tools,
+        extras,
+        segments,
+    }
+}
+
+priv fn field_err(path: str, msg: str) -> hub.util.HubError {
+    hub.util.err_diag(422, hub.util.Diagnostic {
+        category: "validation",
+        message: msg.clone(),
+        field_path: .Some(path.clone()),
+    })
+}
+
+pub fn validate_message(msg: std.json.Value, idx: u64) -> std.json.Value fails { hub.util.HubError } {
+    if !msg.is_object() {
+        fail field_err("conversation[$idx]", "message must be an object")
+    }
+    let .Some(role) = hub.util.obj_str(msg, "role") else {
+        fail field_err("conversation[$idx].role", "message role is required")
+    }
+    if role == "system" {
+        let allowed: [str; 2] = ["role", "content"]
+        hub.util.obj_forbid_unknown(msg, allowed)?
+        let .Some(content) = hub.util.obj_str(msg, "content") else {
+            fail field_err("conversation[$idx].content", "system content must be a string")
+        }
+        let o = std.json.object()
+        o.push("role", hub.util.j_str("system"))
+        o.push("content", hub.util.j_str(content))
+        return o.finish()
+    }
+    if role == "user" {
+        let allowed: [str; 2] = ["role", "content"]
+        hub.util.obj_forbid_unknown(msg, allowed)?
+        let .Some(cv) = hub.util.obj_get(msg, "content") else {
+            fail field_err("conversation[$idx].content", "user content is required")
+        }
+        let o = std.json.object()
+        o.push("role", hub.util.j_str("user"))
+        if cv.is_str() {
+            o.push("content", cv)
+            return o.finish()
+        }
+        if cv.is_array() {
+            let parts = hub.util.list_items(cv)
+            if parts.len() == 0 {
+                fail field_err("conversation[$idx].content", "user content must not be an empty list")
+            }
+            let out_parts: Vec<std.json.Value> = []
+            for p_idx in 0..parts.len() {
+                out_parts.push(validate_content_part(parts[p_idx], idx, p_idx)?)
+            }
+            o.push("content", hub.util.j_list(out_parts))
+            return o.finish()
+        }
+        fail field_err("conversation[$idx].content", "user content must be text or content parts")
+    }
+    if role == "assistant" {
+        let allowed: [str; 4] = ["role", "content", "tool_calls", "thinking"]
+        hub.util.obj_forbid_unknown(msg, allowed)?
+        let content_opt = hub.util.obj_opt_str(msg, "content")?
+        let thinking_opt = hub.util.obj_opt_str(msg, "thinking")?
+        let calls: Vec<std.json.Value> = []
+        if hub.util.obj_get(msg, "tool_calls") is .Some(tcv) && !tcv.is_null() {
+            if !tcv.is_array() {
+                fail field_err("conversation[$idx].tool_calls", "tool_calls must be a list")
+            }
+            let raw_calls = hub.util.list_items(tcv)
+            for c_idx in 0..raw_calls.len() {
+                calls.push(validate_tool_call(raw_calls[c_idx], idx, c_idx)?)
+            }
+        }
+        if content_opt.is_none() && calls.len() == 0 && thinking_opt.is_none() {
+            fail field_err("conversation[$idx]", "assistant message needs content, tool_calls, or thinking")
+        }
+        let o = std.json.object()
+        o.push("role", hub.util.j_str("assistant"))
+        if content_opt is .Some(c) { o.push("content", hub.util.j_str(c)) }
+        if calls.len() > 0 { o.push("tool_calls", hub.util.j_list(calls)) }
+        if thinking_opt is .Some(t) { o.push("thinking", hub.util.j_str(t)) }
+        return o.finish()
+    }
+    if role == "tool" {
+        let allowed: [str; 4] = ["role", "content", "tool_call_id", "name"]
+        hub.util.obj_forbid_unknown(msg, allowed)?
+        let .Some(content) = hub.util.obj_str(msg, "content") else {
+            fail field_err("conversation[$idx].content", "tool content must be a string")
+        }
+        let .Some(call_id) = hub.util.obj_str(msg, "tool_call_id") else {
+            fail field_err("conversation[$idx].tool_call_id", "tool_call_id is required")
+        }
+        if call_id.len() == 0 {
+            fail field_err("conversation[$idx].tool_call_id", "tool_call_id must not be empty")
+        }
+        let name_opt = hub.util.obj_opt_str(msg, "name")?
+        let o = std.json.object()
+        o.push("role", hub.util.j_str("tool"))
+        o.push("content", hub.util.j_str(content))
+        o.push("tool_call_id", hub.util.j_str(call_id))
+        if name_opt is .Some(n) { o.push("name", hub.util.j_str(n)) }
+        return o.finish()
+    }
+    fail field_err("conversation[$idx].role", "unsupported message role: $role")
+}
+
+priv fn validate_content_part(part: std.json.Value, msg_idx: u64, part_idx: u64) -> std.json.Value fails { hub.util.HubError } {
+    if !part.is_object() {
+        fail field_err("conversation[$msg_idx].content[$part_idx]", "content part must be an object")
+    }
+    let .Some(ty) = hub.util.obj_str(part, "type") else {
+        fail field_err("conversation[$msg_idx].content[$part_idx].type", "content part type is required")
+    }
+    if ty == "text" {
+        let allowed: [str; 2] = ["type", "text"]
+        hub.util.obj_forbid_unknown(part, allowed)?
+        let .Some(txt) = hub.util.obj_str(part, "text") else {
+            fail field_err("conversation[$msg_idx].content[$part_idx].text", "text part needs string text")
+        }
+        let o = std.json.object()
+        o.push("type", hub.util.j_str("text"))
+        o.push("text", hub.util.j_str(txt))
+        return o.finish()
+    }
+    if ty == "image" || ty == "video" || ty == "audio" {
+        let allowed: [str; 3] = ["type", "url", "path"]
+        hub.util.obj_forbid_unknown(part, allowed)?
+        let url_opt = hub.util.obj_opt_str(part, "url")?
+        let path_opt = hub.util.obj_opt_str(part, "path")?
+        let has_url: bool = url_opt.is_some()
+        let has_path: bool = path_opt.is_some()
+        if has_url == has_path {
+            fail field_err("conversation[$msg_idx].content[$part_idx]", "a media part needs a url or a path")
+        }
+        let o = std.json.object()
+        o.push("type", hub.util.j_str(ty))
+        if url_opt is .Some(u) {
+            if u.len() == 0 { fail field_err("conversation[$msg_idx].content[$part_idx]", "a media part needs a url or a path") }
+            o.push("url", hub.util.j_str(u))
+        }
+        if path_opt is .Some(p) {
+            if p.len() == 0 { fail field_err("conversation[$msg_idx].content[$part_idx]", "a media part needs a url or a path") }
+            o.push("path", hub.util.j_str(p))
+        }
+        return o.finish()
+    }
+    fail field_err("conversation[$msg_idx].content[$part_idx].type", "unsupported content part type")
+}
+
+priv fn validate_tool_call(tc: std.json.Value, msg_idx: u64, call_idx: u64) -> std.json.Value fails { hub.util.HubError } {
+    if !tc.is_object() {
+        fail field_err("conversation[$msg_idx].tool_calls[$call_idx]", "tool call must be an object")
+    }
+    let allowed: [str; 3] = ["id", "type", "function"]
+    hub.util.obj_forbid_unknown(tc, allowed)?
+    let .Some(id) = hub.util.obj_str(tc, "id") else {
+        fail field_err("conversation[$msg_idx].tool_calls[$call_idx].id", "tool call id is required")
+    }
+    if id.len() == 0 {
+        fail field_err("conversation[$msg_idx].tool_calls[$call_idx].id", "tool call id must not be empty")
+    }
+    if hub.util.obj_get(tc, "type") is .Some(tv) {
+        if !(tv.as_str() is .Some(ts) && ts == "function") {
+            fail field_err("conversation[$msg_idx].tool_calls[$call_idx].type", "tool call type must be 'function'")
+        }
+    }
+    let .Some(fn_val) = hub.util.obj_get(tc, "function") else {
+        fail field_err("conversation[$msg_idx].tool_calls[$call_idx].function", "tool call function is required")
+    }
+    if !fn_val.is_object() {
+        fail field_err("conversation[$msg_idx].tool_calls[$call_idx].function", "function must be an object")
+    }
+    let fn_allowed: [str; 2] = ["name", "arguments"]
+    hub.util.obj_forbid_unknown(fn_val, fn_allowed)?
+    let .Some(fname) = hub.util.obj_str(fn_val, "name") else {
+        fail field_err("conversation[$msg_idx].tool_calls[$call_idx].function.name", "function name is required")
+    }
+    if fname.len() == 0 {
+        fail field_err("conversation[$msg_idx].tool_calls[$call_idx].function.name", "tool name must not be empty")
+    }
+    let .Some(raw_args) = hub.util.obj_get(fn_val, "arguments") else {
+        fail field_err("conversation[$msg_idx].tool_calls[$call_idx].function.arguments", "function arguments required")
+    }
+    let args_obj: std.json.Value = if raw_args.as_str() is .Some(arg_str) {
+        let parsed = hub.util.parse_json_str(arg_str)?
+        if !parsed.is_object() {
+            fail field_err("conversation[$msg_idx].tool_calls[$call_idx].function.arguments", "tool call arguments must be a JSON object")
+        }
+        parsed
+    } else if raw_args.is_object() {
+        raw_args
+    } else {
+        fail field_err("conversation[$msg_idx].tool_calls[$call_idx].function.arguments", "tool call arguments must be a JSON object")
+    }
+    hub.util.validate_json_depth(args_obj, 0)?
+    let fo = std.json.object()
+    fo.push("name", hub.util.j_str(fname))
+    fo.push("arguments", args_obj)
+    let o = std.json.object()
+    o.push("id", hub.util.j_str(id))
+    o.push("type", hub.util.j_str("function"))
+    o.push("function", fo.finish())
+    o.finish()
+}
+
+priv fn validate_tool_definition(tool: std.json.Value, idx: u64) -> (std.json.Value, str) fails { hub.util.HubError } {
+    if !tool.is_object() {
+        fail field_err("tools[$idx]", "tool definition must be an object")
+    }
+    let allowed: [str; 2] = ["type", "function"]
+    hub.util.obj_forbid_unknown(tool, allowed)?
+    let .Some(ty) = hub.util.obj_str(tool, "type") else {
+        fail field_err("tools[$idx].type", "tool type is required")
+    }
+    if ty != "function" {
+        fail field_err("tools[$idx].type", "tool type must be 'function'")
+    }
+    let .Some(fn_val) = hub.util.obj_get(tool, "function") else {
+        fail field_err("tools[$idx].function", "tool function is required")
+    }
+    if !fn_val.is_object() {
+        fail field_err("tools[$idx].function", "tool function must be an object")
+    }
+    let fn_allowed: [str; 4] = ["name", "parameters", "description", "strict"]
+    hub.util.obj_forbid_unknown(fn_val, fn_allowed)?
+    let .Some(name) = hub.util.obj_str(fn_val, "name") else {
+        fail field_err("tools[$idx].function.name", "function name is required")
+    }
+    if name.len() == 0 {
+        fail field_err("tools[$idx].function.name", "function name must not be empty")
+    }
+    let .Some(params) = hub.util.obj_get(fn_val, "parameters") else {
+        fail field_err("tools[$idx].function.parameters", "tool parameters must be a JSON object")
+    }
+    if !params.is_object() {
+        fail field_err("tools[$idx].function.parameters", "tool parameters must be a JSON object")
+    }
+    hub.util.validate_json_depth(params, 0)?
+    let fo = std.json.object()
+    fo.push("name", hub.util.j_str(name))
+    fo.push("parameters", params)
+    if hub.util.obj_get(fn_val, "description") is .Some(dv) {
+        let .Some(ds) = dv.as_str() else {
+            fail field_err("tools[$idx].function.description", "optional tool fields must not be null")
+        }
+        fo.push("description", hub.util.j_str(ds))
+    }
+    if hub.util.obj_get(fn_val, "strict") is .Some(sv) {
+        let .Some(sb) = sv.as_bool() else {
+            fail field_err("tools[$idx].function.strict", "optional tool fields must not be null")
+        }
+        fo.push("strict", hub.util.j_bool(sb))
+    }
+    let o = std.json.object()
+    o.push("type", hub.util.j_str("function"))
+    o.push("function", fo.finish())
+    (o.finish(), name)
+}
+
+pub fn validate_segment_declaration(keys: Vec<str>) -> Vec<str> fails { hub.util.HubError } {
+    let seen: Set<str> = Set.new()
+    let out: Vec<str> = []
+    for k in keys {
+        hub.util.validate_segment_key(k)?
+        if !seen.insert(k.clone()) {
+            fail hub.util.err_unprocessable("segment keys must be unique")
+        }
+        out.push(k.clone())
+    }
+    out
+}
+
+pub fn require_segments(ex: ProcessedExample, expected: Vec<str>) fails { hub.util.HubError } {
+    if ex.segments.len() != expected.len() {
+        fail field_err("segments", "Segment keys must match the first retained row.")
+    }
+    for k in expected {
+        if !ex.segments.contains(k) {
+            fail field_err("segments", "Segment keys must match the first retained row.")
+        }
+    }
+}

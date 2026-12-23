@@ -25,9 +25,10 @@ export default defineConfig({
   },
   webServer: [
     {
-      command: "cd .. && uv run python scripts/serve_test_catalog.py",
+      command: `cd .. && (test -x ./llm-eval-hub || blood build -o ./llm-eval-hub) && ./llm-eval-hub --e2e-seed --catalog /tmp/llm-eval-e2e-catalog --port ${apiPort}`,
       url: `${apiUrl}/datasets`,
       reuseExistingServer: false,
+      timeout: 180_000,
       env: { WORKBENCH_TEST_API_PORT: apiPort },
     },
     {
