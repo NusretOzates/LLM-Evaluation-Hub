@@ -67,11 +67,11 @@ src/
 
 ### Standalone Blood Libraries
 
-Three reusable pure-Blood components extracted from this project are published as standalone packages and consumed via `package.blood`:
+Three reusable pure-Blood components extracted from this project are published as standalone packages and consumed via `package.blood` alongside Blood's built-in `http`, `sql`, `sql.sqlite`, `ratelimit`, `cache`, and `schedule` packages:
 
-- [`NusretOzates/blood-jsonschema`](https://github.com/NusretOzates/blood-jsonschema) (`namespace jsonschema`, `caps: []`) — Draft 2020-12 JSON Schema meta-validator & instance validator with OpenAI-style strict mode.
-- [`NusretOzates/blood-pyeval`](https://github.com/NusretOzates/blood-pyeval) (`namespace pyeval`, `caps: []`) — Zero-capability sandboxed Python-subset evaluator for `process`, `preprocess`, and `score` scripts.
-- [`NusretOzates/blood-hf`](https://github.com/NusretOzates/blood-hf) (`namespace hf`) — Hugging Face Hub REST API & Datasets Server client with retry/backoff, split discovery, file listing, and raw blob downloads.
+- [`NusretOzates/blood-jsonschema`](https://github.com/NusretOzates/blood-jsonschema) (`v0.2.0`, `namespace jsonschema`, `caps: []`) — Draft 2020-12 JSON Schema meta-validator & instance validator with OpenAI-style strict mode and linear-time `pattern`/`patternProperties`/`propertyNames` via Blood's `regex` package.
+- [`NusretOzates/blood-pyeval`](https://github.com/NusretOzates/blood-pyeval) (`v0.1.0`, `namespace pyeval`, `caps: []`) — Zero-capability sandboxed Python-subset evaluator for `process`, `preprocess`, and `score` scripts.
+- [`NusretOzates/blood-hf`](https://github.com/NusretOzates/blood-hf) (`v0.2.0`, `namespace hf`) — Hugging Face Hub REST API, Datasets Server, and pure-Blood `parquet` shard inspection client with `schedule`-backed jittered retries.
 
 ### Exploring the codebase with Blood CLI
 

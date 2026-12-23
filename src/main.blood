@@ -384,7 +384,14 @@ pub fn main() -> u8 {
         }
         defer { signals.close() ?? () }
 
-        let cache = std.sync.Shared.new_mutex<hub.imports.SampleCache>(hub.imports.SampleCache.new())
+        let sample_cache: hub.imports.SampleCache = match (try hub.imports.SampleCache.new()) {
+            .Ok(c) => c,
+            .Err(e) => {
+                std.sys.Stdio.eprintln("failed to initialize sample cache: ${std.text.show(e)}")
+                return 1u8
+            },
+        }
+        let cache = std.sync.Shared.new_mutex<hub.imports.SampleCache>(move sample_cache)
         defer std.sync.Shared.release_mutex(move cache)
         let admission = std.sync.Shared.new_atomic<u64>(0u64)
         defer std.sync.Shared.release_atomic(move admission)

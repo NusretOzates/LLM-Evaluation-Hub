@@ -273,9 +273,11 @@ pub fn send_chat_completion(
     let url = chat_completions_url(profile.base_url)
     let body_text = body.encode()
     let timeout_ms: u64 = if timeout_secs > 0.0 { (timeout_secs * 1000.0).to_u64() } else { 120_000 }
-    let max_attempts: i64 = if retries < 0 { 1 } else { retries + 1 }
+    let retry_count: u64 = if retries > 0 { retries.to_u64() } else { 0u64 }
+    let retry_drv = build_inference_retry_schedule(retry_count).start_at(started_ns)
+    let retry_rng = std.rand.seeded(started_ns ^ (ordinal.to_u64() + 1u64))
 
-    for attempt in 0..max_attempts {
+    loop (attempt: i64 = 0) {
         // Rate limit wait
         loop {
             let now_ns = std.sys.Clock.now()
@@ -302,7 +304,7 @@ pub fn send_chat_completion(
             if auth_res is .Ok(authed) { req = authed }
         }
         let resp_res: Result<http.ClientResponse, http.ClientError> = try http.Client.execute(req)
-        let retry_wait_ms: u64 = 0
+        let delay_hint_ns: Option<u64> = .None
         let should_retry: bool = false
         match resp_res {
             .Ok(resp) => {
@@ -343,8 +345,9 @@ pub fn send_chat_completion(
                 result.error = .Some("endpoint returned HTTP ${resp.status}")
                 if resp.status == 429 || resp.status >= 500 {
                     should_retry = true
-                    let ra = resp.headers.get("retry-after")
-                    retry_wait_ms = compute_retry_ms(ra, attempt)
+                    if resp.retry_after_secs() is .Some(secs) {
+                        delay_hint_ns = .Some(secs * 1_000_000_000u64)
+                    }
                 } else {
                     break
                 }
@@ -352,33 +355,44 @@ pub fn send_chat_completion(
             .Err(_) => {
                 result.error = .Some("connection or timeout failure")
                 should_retry = true
-                retry_wait_ms = compute_retry_ms(.None, attempt)
             },
         }
-        if should_retry && attempt + 1 < max_attempts {
-            std.sys.Clock.sleep(std.time.millis(retry_wait_ms.to_i64()))
-        } else {
+        if !should_retry {
             break
+        }
+        match retry_drv.step(std.sys.Clock.now(), retry_rng.next(), delay_hint_ns) {
+            .Continue { delay_ns, .. } => {
+                if delay_ns > 0u64 {
+                    std.sys.Clock.sleep(std.time.nanos(delay_ns))
+                }
+                continue(attempt + 1)
+            },
+            .Done => break,
         }
     }
     result.latency_ms = .Some(((std.sys.Clock.now() - started_ns).to_f64()) / 1_000_000.0)
     (result, false)
 }
 
-priv fn compute_retry_ms(header: Option<str>, attempt: i64) -> u64 {
-    if header is .Some(h) {
-        let parsed = try std.num.parse_f64(h.trim())
-        if parsed is .Ok(secs) && secs >= 0.0 && std.f64.is_finite(secs) {
-            return (secs * 1000.0).to_u64()
-        }
+priv fn build_inference_retry_schedule(retries: u64) -> schedule.Schedule {
+    if retries == 0u64 {
+        return schedule.never()
     }
-    let shift: u64 = if attempt < 0 { 0 } else if attempt > 6 { 6 } else { attempt.to_u64() }
-    let secs: u64 = 1u64 << shift
-    let capped = if secs > 60 { 60 } else { secs }
-    capped * 1000
+    let s0 = schedule.exponential(1_000_000_000u64)
+    let j = try s0.jittered(.Equal)
+    let s1 = match j {
+        .Ok(v) => v,
+        .Err(_) => s0,
+    }
+    let c = try s1.capped(60_000_000_000u64)
+    let s2 = match c {
+        .Ok(v) => v,
+        .Err(_) => s1,
+    }
+    let r = try s2.with_recurs(retries)
+    match r {
+        .Ok(v) => v,
+        .Err(_) => s2,
+    }
 }
-
-// ============================================================================
-// Profiles & Output Formats Persistence
-// ============================================================================
 

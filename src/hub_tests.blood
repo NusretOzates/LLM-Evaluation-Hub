@@ -49,15 +49,15 @@ test "pyeval executes process, preprocess, score, f-strings, json, and comprehen
     assert (hub.util.obj_f64(scores, "accuracy") ?? -1.0) == 1.0
 }
 
-test "jsonschema validates strict schemas and rejects remote refs" {
-    let schema = hub.util.parse_json_str(r#"{"type":"object","properties":{"ok":{"type":"boolean"},"score":{"type":"integer","minimum":0,"maximum":5}},"required":["ok","score"],"additionalProperties":false}"#)?
+test "jsonschema validates strict schemas, regex patterns, and rejects remote refs" {
+    let schema = hub.util.parse_json_str(r#"{"type":"object","properties":{"ok":{"type":"boolean"},"score":{"type":"integer","minimum":0,"maximum":5},"code":{"type":"string","pattern":"^[A-Z]{2}-[0-9]{2}$"}},"required":["ok","score","code"],"additionalProperties":false}"#)?
     jsonschema.check_schema(schema, true)?
 
-    let good = hub.util.parse_json_str(r#"{"ok":true,"score":4}"#)?
+    let good = hub.util.parse_json_str(r#"{"ok":true,"score":4,"code":"OK-42"}"#)?
     assert jsonschema.validate(schema, good).len() == 0
 
-    let bad = hub.util.parse_json_str(r#"{"ok":true,"score":9,"extra":1}"#)?
-    assert jsonschema.validate(schema, bad).len() > 0
+    let bad = hub.util.parse_json_str(r#"{"ok":true,"score":9,"code":"bad","extra":1}"#)?
+    assert jsonschema.validate(schema, bad).len() == 3
 
     let remote_ref = hub.util.parse_json_str(r#"{"$ref":"https://example.com/schema.json"}"#)?
     let ref_res = try jsonschema.check_schema(remote_ref, false)
@@ -158,7 +158,7 @@ test "imports sample, preview, submit, and worker execution with SyntheticE2eSou
     provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory, hub.imports.SyntheticE2eSource } {
         hub.db.initialize_schema()?
         let _ = hub.catalog.ensure_paths([["Imported", "Synth"]])?
-        let cache = std.sync.Shared.new_mutex<hub.imports.SampleCache>(hub.imports.SampleCache.new())
+        let cache = std.sync.Shared.new_mutex<hub.imports.SampleCache>(hub.imports.SampleCache.new()?)
         defer std.sync.Shared.release_mutex(move cache)
         let stop = std.sync.Shared.new_atomic<u64>(0u64)
         defer std.sync.Shared.release_atomic(move stop)
@@ -294,7 +294,7 @@ test "http api routing, CORS preflight, tag updates, and compare via http.call" 
         hub.db.initialize_schema()?
         hub.db.seed_e2e_catalog()?
 
-        let cache = std.sync.Shared.new_mutex<hub.imports.SampleCache>(hub.imports.SampleCache.new())
+        let cache = std.sync.Shared.new_mutex<hub.imports.SampleCache>(hub.imports.SampleCache.new()?)
         defer std.sync.Shared.release_mutex(move cache)
         let adm = std.sync.Shared.new_atomic<u64>(0u64)
         defer std.sync.Shared.release_atomic(move adm)

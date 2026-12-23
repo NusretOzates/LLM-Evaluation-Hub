@@ -13,15 +13,22 @@ pub struct CachedSample {
     pub expires_at: str
 }
 
-/// Bounded FIFO cache (up to 10 entries) storing recent [[CachedSample]] snapshots.
+priv const SAMPLE_CACHE_MAX_ENTRIES: u64 = 10u64
+priv const SAMPLE_CACHE_TTL_NS: u64 = 3_600_000_000_000u64
+
+/// Bounded O(1) LRU + TTL cache (up to 10 entries, 1h TTL) backed by Blood's `cache.Cache`.
 pub struct SampleCache {
-    pub order: Vec<str>
-    pub items: Map<str, CachedSample>
+    pub inner: cache.Cache<str, CachedSample>
 }
 
-/// Creates an empty [[SampleCache]].
-pub fn SampleCache.new() -> SampleCache {
-    SampleCache { order: [], items: Map.new() }
+/// Creates an empty [[SampleCache]] with LRU eviction and a 1-hour write TTL.
+pub fn SampleCache.new() -> SampleCache fails { cache.Error } {
+    let inner = cache.Cache.new<str, CachedSample>(cache.Config {
+        max_entries: SAMPLE_CACHE_MAX_ENTRIES,
+        ttl_ns: SAMPLE_CACHE_TTL_NS,
+        policy: .Lru,
+    })?
+    SampleCache { inner }
 }
 
 /// Returns available import source kinds and server-enforced row/byte limits.
@@ -107,16 +114,9 @@ pub fn create_sample(
         columns: columns_v.clone(),
         expires_at: expires_at.clone(),
     }
+    let now_ns = std.sys.Clock.now()
     Shared.with_mutex(cache) { mut c =>
-        c.items.insert(sample_id.clone(), entry.clone())
-        c.order.push(sample_id.clone())
-        while c.order.len() > 10 {
-            let old = c.order[0].clone()
-            let next_order: Vec<str> = []
-            for idx in 1..c.order.len() { next_order.push(c.order[idx].clone()) }
-            c.order = next_order
-            let _ = c.items.remove(old)
-        }
+        let _ = c.inner.put_at(sample_id.clone(), move entry, now_ns)
     }
 
     let o = std.json.object()
@@ -157,7 +157,8 @@ pub fn run_preview(
         fail hub.util.err_diag(422, hub.util.Diagnostic { category: "resource_limit", message: "Processor source exceeds 64 KiB." })
     }
 
-    let sample_opt: Option<CachedSample> = Shared.with_mutex(cache) { c => c.items.lookup(sample_id) }
+    let now_ns = std.sys.Clock.now()
+    let sample_opt: Option<CachedSample> = Shared.with_mutex(cache) { mut c => c.inner.get_at(sample_id, now_ns) }
     let .Some(sample) = sample_opt else {
         fail hub.util.err_diag(404, hub.util.Diagnostic { category: "not_found", message: "Source sample not found." })
     }
